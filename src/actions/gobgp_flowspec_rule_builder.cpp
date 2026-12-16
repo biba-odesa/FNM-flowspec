@@ -1,4 +1,9 @@
 #include "gobgp_flowspec_rule_builder.hpp"
+#ifdef _WIN32
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#endif
 
 #include <charconv>
 
@@ -51,6 +56,89 @@ bool parse_gobgp_flowspec_redirect_rt(const std::string& route_target, uint32_t&
     return asn <= UINT16_MAX || value <= UINT16_MAX;
 }
 
+namespace {
+
+bgp_flow_spec_action_types_t effective_action(const gobgp_flowspec_action_settings_t& settings,
+                                             unsigned int protocol) {
+    switch (protocol) {
+    case static_cast<unsigned int>(ip_protocol_t::TCP):
+        return settings.tcp.value_or(settings.fallback);
+    case static_cast<unsigned int>(ip_protocol_t::UDP):
+        return settings.udp.value_or(settings.fallback);
+    case static_cast<unsigned int>(ip_protocol_t::ICMP):
+        return settings.icmp.value_or(settings.fallback);
+    default:
+        return settings.fallback;
+    }
+}
+
+} // namespace
+
+bool parse_gobgp_flowspec_action_settings(const configuration_map_t& options,
+                                         bool flowspec_enabled,
+                                         gobgp_flowspec_action_settings_t& settings,
+                                         std::string& error) {
+    using action_t = bgp_flow_spec_action_types_t;
+    gobgp_flowspec_action_settings_t parsed;
+    std::optional<action_t> fallback;
+    const auto read_action = [&](const char* key, std::optional<action_t>& result) {
+        const auto option = options.find(key);
+        if (option == options.end()) {
+            return true;
+        }
+        action_t action;
+        if (!parse_gobgp_flowspec_action(option->second, action)) {
+            error = std::string(key) + " must be discard, redirect, or redirect-vrf";
+            return false;
+        }
+        result = action;
+        return true;
+    };
+
+    if (!read_action("gobgp_flowspec_action", fallback) ||
+        !read_action("gobgp_flowspec_action_tcp", parsed.tcp) ||
+        !read_action("gobgp_flowspec_action_udp", parsed.udp) ||
+        !read_action("gobgp_flowspec_action_icmp", parsed.icmp)) {
+        return false;
+    }
+    parsed.fallback = fallback.value_or(parsed.fallback);
+
+    // The fallback remains effective for destination-only rules even with all three overrides.
+    const auto uses = [&](action_t action) {
+        return parsed.fallback == action || parsed.tcp == action || parsed.udp == action || parsed.icmp == action;
+    };
+    if (flowspec_enabled && uses(action_t::FLOW_SPEC_ACTION_REDIRECT)) {
+        const auto target = options.find("gobgp_flowspec_redirect_ipv4");
+        struct in_addr address{};
+        if (target == options.end() || target->second.find('\0') != std::string::npos ||
+            inet_pton(AF_INET, target->second.c_str(), &address) != 1 || address.s_addr == 0) {
+            error = "FlowSpec redirect requires a valid nonzero gobgp_flowspec_redirect_ipv4";
+            return false;
+        }
+        parsed.redirect_ipv4 = address.s_addr;
+    }
+    if (flowspec_enabled && uses(action_t::FLOW_SPEC_ACTION_REDIRECT_VRF)) {
+        const auto target = options.find("gobgp_flowspec_redirect_rt");
+        if (target == options.end() ||
+            !parse_gobgp_flowspec_redirect_rt(target->second, parsed.redirect_rt_as, parsed.redirect_rt_value)) {
+            error = "FlowSpec redirect-vrf requires a valid gobgp_flowspec_redirect_rt Route Target";
+            return false;
+        }
+    }
+    settings = parsed;
+    error.clear();
+    return true;
+}
+
+flow_spec_rule_t build_gobgp_flowspec_ipv4_rule(uint32_t victim_ipv4,
+                                               const attack_details_t& current_attack,
+                                               const gobgp_flowspec_action_settings_t& settings,
+                                               std::optional<uint16_t> destination_port) {
+    const auto action = effective_action(settings, current_attack.attack_protocol);
+    return build_gobgp_flowspec_ipv4_rule(victim_ipv4, current_attack, settings.redirect_ipv4, destination_port,
+                                       action, settings.redirect_rt_as, settings.redirect_rt_value);
+}
+
 flow_spec_rule_t build_gobgp_flowspec_ipv4_rule(uint32_t victim_ipv4,
                                                  const attack_details_t& current_attack,
                                                  uint32_t redirect_ipv4,
@@ -63,8 +151,10 @@ flow_spec_rule_t build_gobgp_flowspec_ipv4_rule(uint32_t victim_ipv4,
 
     bgp_flow_spec_action_t flow_spec_action;
     flow_spec_action.set_type(action_type);
-    flow_spec_action.set_redirect_rt_as(redirect_rt_as);
-    flow_spec_action.set_redirect_rt_value(redirect_rt_value);
+    if (action_type == bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT_VRF) {
+        flow_spec_action.set_redirect_rt_as(redirect_rt_as);
+        flow_spec_action.set_redirect_rt_value(redirect_rt_value);
+    }
     flow_spec_rule.set_action(flow_spec_action);
 
     if (action_type == bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT) {

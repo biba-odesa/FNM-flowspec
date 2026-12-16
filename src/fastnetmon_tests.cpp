@@ -598,25 +598,6 @@ TEST(flowspec, gobgp_static_discard_ipv4_wire_encoding) {
               0);
 }
 
-TEST(gobgp_flowspec_rule_builder, default_and_explicit_redirect_actions_are_backward_compatible) {
-    uint32_t victim_ipv4 = 0;
-    uint32_t redirect_ipv4 = 0;
-    ASSERT_TRUE(convert_ip_as_string_to_uint_safe("10.10.10.10", victim_ipv4));
-    ASSERT_TRUE(convert_ip_as_string_to_uint_safe("192.168.100.50", redirect_ipv4));
-
-    attack_details_t current_attack = make_gobgp_flowspec_port_attack(static_cast<unsigned int>(ip_protocol_t::TCP));
-    const flow_spec_rule_t default_rule = build_gobgp_flowspec_ipv4_rule(victim_ipv4, current_attack, redirect_ipv4, 443);
-    const flow_spec_rule_t explicit_rule = build_gobgp_flowspec_ipv4_rule(
-        victim_ipv4, current_attack, redirect_ipv4, 443, bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT);
-
-    EXPECT_EQ(default_rule.get_action().get_type(), bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT);
-    EXPECT_EQ(explicit_rule.get_action().get_type(), bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT);
-    EXPECT_EQ(default_rule.ipv4_nexthops, std::vector<uint32_t>{ redirect_ipv4 });
-    EXPECT_EQ(explicit_rule.ipv4_nexthops, std::vector<uint32_t>{ redirect_ipv4 });
-    EXPECT_EQ(build_attributes_for_gobgp_flowspec_announce(default_rule).size(), 3U);
-    EXPECT_EQ(build_attributes_for_gobgp_flowspec_announce(explicit_rule).size(), 3U);
-}
-
 TEST(gobgp_flowspec_rule_builder, discard_rules_do_not_include_redirect_ipv4) {
     uint32_t victim_ipv4 = 0;
     ASSERT_TRUE(convert_ip_as_string_to_uint_safe("10.10.10.10", victim_ipv4));
@@ -651,6 +632,93 @@ TEST(gobgp_flowspec_rule_builder, validates_configured_action_names) {
     EXPECT_EQ(action_type, bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_DISCARD);
     EXPECT_FALSE(parse_gobgp_flowspec_action("drop", action_type));
     EXPECT_FALSE(parse_gobgp_flowspec_action("", action_type));
+}
+
+TEST(gobgp_flowspec_rule_builder, configured_action_precedence_and_wire_format) {
+    const std::array<unsigned int, 4> protocols{6, 17, 1, 0};
+    const std::string discard("\xc0\x10\x08\x80\x06\x00\x00\x00\x00\x00\x00", 11);
+    const std::string redirect("\xc0\x10\x08\x01\x0c\xac\x14\x42\x03\x00\x00", 11);
+    const std::string redirect_vrf("\xc0\x10\x08\x82\x08\x00\x01\x00\x82\x02\x9a", 11);
+    uint32_t victim = 0;
+    ASSERT_TRUE(convert_ip_as_string_to_uint_safe("192.0.2.1", victim));
+
+    const auto check = [&](const configuration_map_t& config, const std::array<std::string, 4>& expected) {
+        gobgp_flowspec_action_settings_t settings;
+        std::string error;
+        ASSERT_TRUE(parse_gobgp_flowspec_action_settings(config, true, settings, error)) << error;
+        for (size_t i = 0; i < protocols.size(); ++i) {
+            SCOPED_TRACE(protocols[i]);
+            const auto attack = make_gobgp_flowspec_port_attack(protocols[i]);
+            for (auto port : {std::optional<uint16_t>{}, std::optional<uint16_t>{443}}) {
+                const auto rule = build_gobgp_flowspec_ipv4_rule(victim, attack, settings, port);
+                const auto attrs = build_attributes_for_gobgp_flowspec_announce(rule);
+                ASSERT_EQ(attrs.size(), 3U);
+                EXPECT_EQ(std::string(reinterpret_cast<const char*>(attrs[2].get_pointer()), attrs[2].get_used_size()),
+                          expected[i]);
+                const std::string action_text = expected[i] == discard ? "action=discard" :
+                    expected[i] == redirect ? "redirect=172.20.66.3" : "redirect_rt=65666:666";
+                EXPECT_NE(format_gobgp_flowspec_rule(rule).find(action_text), std::string::npos);
+                EXPECT_NE(format_gobgp_flowspec_add_success_notification(rule, "test-uuid", std::nullopt).find(action_text),
+                          std::string::npos);
+                EXPECT_EQ(rule.protocols.empty(), protocols[i] == 0);
+                EXPECT_EQ(rule.destination_ports.empty(), !port || (protocols[i] != 6 && protocols[i] != 17));
+            }
+        }
+    };
+    check({}, {discard, discard, discard, discard});
+    configuration_map_t config{{"gobgp_flowspec_action", "redirect"},
+                               {"gobgp_flowspec_redirect_ipv4", "172.20.66.3"}};
+    check(config, {redirect, redirect, redirect, redirect});
+    config["gobgp_flowspec_action"] = "discard";
+    config["gobgp_flowspec_action_tcp"] = "redirect";
+    config["gobgp_flowspec_action_udp"] = "discard";
+    config["gobgp_flowspec_action_icmp"] = "discard";
+    check(config, {redirect, discard, discard, discard});
+    config["gobgp_flowspec_action_udp"] = "redirect-vrf";
+    config["gobgp_flowspec_redirect_rt"] = "65666:666";
+    check(config, {redirect, redirect_vrf, discard, discard});
+    config["gobgp_flowspec_action"] = "redirect-vrf";
+    config.erase("gobgp_flowspec_action_icmp");
+    check(config, {redirect, redirect_vrf, redirect_vrf, redirect_vrf});
+}
+
+TEST(gobgp_flowspec_rule_builder, validates_overrides_and_only_required_redirect_targets) {
+    gobgp_flowspec_action_settings_t settings;
+    std::string error;
+    configuration_map_t config;
+    const auto parse = [&] { return parse_gobgp_flowspec_action_settings(config, true, settings, error); };
+    for (const char* key : {"gobgp_flowspec_action", "gobgp_flowspec_action_tcp",
+                            "gobgp_flowspec_action_udp", "gobgp_flowspec_action_icmp"}) {
+        for (const char* invalid : {"", "drop"}) {
+            config[key] = invalid;
+            EXPECT_FALSE(parse());
+            EXPECT_NE(error.find(key), std::string::npos);
+        }
+        config.erase(key);
+    }
+    config["gobgp_flowspec_action_tcp"] = "redirect";
+    EXPECT_FALSE(parse());
+    for (const char* invalid : {"", "0.0.0.0", "not-ip", "172.20.66.3 garbage"}) {
+        config["gobgp_flowspec_redirect_ipv4"] = invalid;
+        EXPECT_FALSE(parse());
+        EXPECT_NE(error.find("gobgp_flowspec_redirect_ipv4"), std::string::npos);
+    }
+    config["gobgp_flowspec_redirect_ipv4"] = "172.20.66.3";
+    config["gobgp_flowspec_action_icmp"] = "redirect-vrf";
+    EXPECT_FALSE(parse());
+    config["gobgp_flowspec_redirect_rt"] = "65666:65536";
+    EXPECT_FALSE(parse());
+    EXPECT_NE(error.find("gobgp_flowspec_redirect_rt"), std::string::npos);
+    config["gobgp_flowspec_redirect_rt"] = "65666:666";
+    EXPECT_TRUE(parse()) << error;
+    config["gobgp_flowspec_action_tcp"] = "discard";
+    config["gobgp_flowspec_action_icmp"] = "discard";
+    config["gobgp_flowspec_redirect_ipv4"] = "invalid";
+    config["gobgp_flowspec_redirect_rt"] = "invalid";
+    EXPECT_TRUE(parse()) << error;
+    config["gobgp_flowspec_action"] = "redirect";
+    config["gobgp_flowspec_action_udp"] = "discard";
+    EXPECT_FALSE(parse()) << "The global fallback still applies to destination-only rules";
 }
 
 TEST(gobgp_flowspec_rule_builder, validates_redirect_vrf_action_name) {
@@ -769,16 +837,21 @@ TEST(gobgp_flowspec_lifecycle, redirect_vrf_protocol_only_escalation_preserves_a
     ASSERT_TRUE(convert_ip_as_string_to_uint_safe("10.10.10.10", victim_ipv4));
 
     const auto redirect_vrf = bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT_VRF;
+    gobgp_flowspec_action_settings_t settings;
+    std::string error;
+    ASSERT_TRUE(parse_gobgp_flowspec_action_settings({{"gobgp_flowspec_action_udp", "redirect-vrf"},
+                                                    {"gobgp_flowspec_redirect_rt", "65666:666"}},
+                                                   true, settings, error)) << error;
     const attack_details_t udp_attack = make_gobgp_flowspec_port_attack(static_cast<unsigned int>(ip_protocol_t::UDP));
     const flow_spec_rule_t protocol_only_rule =
-        build_gobgp_flowspec_ipv4_rule(victim_ipv4, udp_attack, 0, std::nullopt, redirect_vrf, 65666, 666);
+        build_gobgp_flowspec_ipv4_rule(victim_ipv4, udp_attack, settings);
     gobgp_flowspec_rule_key_t protocol_only_key;
     ASSERT_TRUE(build_gobgp_flowspec_rule_key(protocol_only_rule, protocol_only_key));
 
     gobgp_flowspec_lifecycle_t lifecycle;
     for (uint16_t port : { 8080, 4431, 53, 123 }) {
         const flow_spec_rule_t port_rule =
-            build_gobgp_flowspec_ipv4_rule(victim_ipv4, udp_attack, 0, port, redirect_vrf, 65666, 666);
+            build_gobgp_flowspec_ipv4_rule(victim_ipv4, udp_attack, settings, port);
         gobgp_flowspec_rule_key_t port_key;
         ASSERT_TRUE(build_gobgp_flowspec_rule_key(port_rule, port_key));
         ASSERT_TRUE(lifecycle.begin_announce(port_key, port_rule));
@@ -787,7 +860,7 @@ TEST(gobgp_flowspec_lifecycle, redirect_vrf_protocol_only_escalation_preserves_a
     }
 
     const flow_spec_rule_t fifth_port_rule =
-        build_gobgp_flowspec_ipv4_rule(victim_ipv4, udp_attack, 0, 773, redirect_vrf, 65666, 666);
+        build_gobgp_flowspec_ipv4_rule(victim_ipv4, udp_attack, settings, 773);
     gobgp_flowspec_rule_key_t fifth_port_key;
     ASSERT_TRUE(build_gobgp_flowspec_rule_key(fifth_port_rule, fifth_port_key));
 
@@ -810,7 +883,8 @@ TEST(gobgp_flowspec_rule_builder, tcp_protocol) {
     attack_details_t current_attack;
     current_attack.attack_protocol = static_cast<unsigned int>(ip_protocol_t::TCP);
 
-    flow_spec_rule_t flow_spec_rule = build_gobgp_flowspec_ipv4_rule(victim_ipv4, current_attack, redirect_ipv4);
+    flow_spec_rule_t flow_spec_rule = build_gobgp_flowspec_ipv4_rule(
+        victim_ipv4, current_attack, redirect_ipv4, std::nullopt, bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT);
 
     EXPECT_TRUE(flow_spec_rule.destination_subnet_ipv4_used);
     EXPECT_EQ(flow_spec_rule.destination_subnet_ipv4, subnet_cidr_mask_t(victim_ipv4, 32));
@@ -837,7 +911,8 @@ TEST(gobgp_flowspec_rule_builder, udp_protocol) {
     attack_details_t current_attack;
     current_attack.attack_protocol = static_cast<unsigned int>(ip_protocol_t::UDP);
 
-    flow_spec_rule_t flow_spec_rule = build_gobgp_flowspec_ipv4_rule(victim_ipv4, current_attack, redirect_ipv4);
+    flow_spec_rule_t flow_spec_rule = build_gobgp_flowspec_ipv4_rule(
+        victim_ipv4, current_attack, redirect_ipv4, std::nullopt, bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT);
 
     EXPECT_TRUE(flow_spec_rule.destination_subnet_ipv4_used);
     EXPECT_EQ(flow_spec_rule.destination_subnet_ipv4, subnet_cidr_mask_t(victim_ipv4, 32));
@@ -864,7 +939,8 @@ TEST(gobgp_flowspec_rule_builder, icmp_protocol) {
     attack_details_t current_attack;
     current_attack.attack_protocol = static_cast<unsigned int>(ip_protocol_t::ICMP);
 
-    flow_spec_rule_t flow_spec_rule = build_gobgp_flowspec_ipv4_rule(victim_ipv4, current_attack, redirect_ipv4);
+    flow_spec_rule_t flow_spec_rule = build_gobgp_flowspec_ipv4_rule(
+        victim_ipv4, current_attack, redirect_ipv4, std::nullopt, bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT);
 
     EXPECT_TRUE(flow_spec_rule.destination_subnet_ipv4_used);
     EXPECT_EQ(flow_spec_rule.destination_subnet_ipv4, subnet_cidr_mask_t(victim_ipv4, 32));
@@ -891,7 +967,8 @@ TEST(gobgp_flowspec_rule_builder, unsupported_protocol) {
     attack_details_t current_attack;
     current_attack.attack_protocol = 0;
 
-    flow_spec_rule_t flow_spec_rule = build_gobgp_flowspec_ipv4_rule(victim_ipv4, current_attack, redirect_ipv4);
+    flow_spec_rule_t flow_spec_rule = build_gobgp_flowspec_ipv4_rule(
+        victim_ipv4, current_attack, redirect_ipv4, std::nullopt, bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT);
 
     EXPECT_TRUE(flow_spec_rule.destination_subnet_ipv4_used);
     EXPECT_EQ(flow_spec_rule.destination_subnet_ipv4, subnet_cidr_mask_t(victim_ipv4, 32));
@@ -914,7 +991,8 @@ TEST(gobgp_flowspec_rule_builder, tcp_selected_destination_port) {
     ASSERT_TRUE(convert_ip_as_string_to_uint_safe("192.168.100.50", redirect_ipv4));
 
     attack_details_t current_attack = make_gobgp_flowspec_port_attack(static_cast<unsigned int>(ip_protocol_t::TCP));
-    flow_spec_rule_t flow_spec_rule = build_gobgp_flowspec_ipv4_rule(victim_ipv4, current_attack, redirect_ipv4, 443);
+    flow_spec_rule_t flow_spec_rule = build_gobgp_flowspec_ipv4_rule(
+        victim_ipv4, current_attack, redirect_ipv4, 443, bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT);
 
     EXPECT_EQ(flow_spec_rule.protocols, std::vector<ip_protocol_t>{ ip_protocol_t::TCP });
     EXPECT_EQ(flow_spec_rule.destination_ports, std::vector<uint16_t>{ 443 });
@@ -927,7 +1005,8 @@ TEST(gobgp_flowspec_rule_builder, udp_selected_destination_port) {
     ASSERT_TRUE(convert_ip_as_string_to_uint_safe("192.168.100.50", redirect_ipv4));
 
     attack_details_t current_attack = make_gobgp_flowspec_port_attack(static_cast<unsigned int>(ip_protocol_t::UDP));
-    flow_spec_rule_t flow_spec_rule = build_gobgp_flowspec_ipv4_rule(victim_ipv4, current_attack, redirect_ipv4, 53);
+    flow_spec_rule_t flow_spec_rule = build_gobgp_flowspec_ipv4_rule(
+        victim_ipv4, current_attack, redirect_ipv4, 53, bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT);
 
     EXPECT_EQ(flow_spec_rule.protocols, std::vector<ip_protocol_t>{ ip_protocol_t::UDP });
     EXPECT_EQ(flow_spec_rule.destination_ports, std::vector<uint16_t>{ 53 });
@@ -940,7 +1019,8 @@ TEST(gobgp_flowspec_rule_builder, icmp_ignores_selected_destination_port) {
     ASSERT_TRUE(convert_ip_as_string_to_uint_safe("192.168.100.50", redirect_ipv4));
 
     attack_details_t current_attack = make_gobgp_flowspec_port_attack(static_cast<unsigned int>(ip_protocol_t::ICMP));
-    flow_spec_rule_t flow_spec_rule = build_gobgp_flowspec_ipv4_rule(victim_ipv4, current_attack, redirect_ipv4, 443);
+    flow_spec_rule_t flow_spec_rule = build_gobgp_flowspec_ipv4_rule(
+        victim_ipv4, current_attack, redirect_ipv4, 443, bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT);
 
     EXPECT_EQ(flow_spec_rule.protocols, std::vector<ip_protocol_t>{ ip_protocol_t::ICMP });
     EXPECT_TRUE(flow_spec_rule.destination_ports.empty());

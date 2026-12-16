@@ -30,6 +30,7 @@ namespace {
 // This state is process-local. After a FastNetMon restart UUIDs for paths added before the restart are unavailable,
 // so reconciliation with already installed GoBGP FlowSpec paths is intentionally not implemented yet.
 gobgp_flowspec_lifecycle_t gobgp_flowspec_lifecycle;
+gobgp_flowspec_action_settings_t flowspec_action_settings;
 
 bool parse_positive_gobgp_flowspec_option(const std::string& option_name,
                                           const std::string& option_value,
@@ -47,35 +48,6 @@ bool parse_positive_gobgp_flowspec_option(const std::string& option_name,
     }
 
     parsed_value = value;
-    return true;
-}
-
-bool get_configured_gobgp_flowspec_action(bgp_flow_spec_action_types_t& action_type) {
-    if (parse_gobgp_flowspec_action(fastnetmon_global_configuration.gobgp_flowspec_action, action_type)) {
-        return true;
-    }
-
-    logger << log4cpp::Priority::ERROR << "Configuration error: gobgp_flowspec_action must be redirect, discard, or redirect-vrf";
-    return false;
-}
-
-bool get_configured_gobgp_flowspec_redirect_ipv4(uint32_t& redirect_ipv4) {
-    if (!convert_ip_as_string_to_uint_safe(fastnetmon_global_configuration.gobgp_flowspec_redirect_ipv4, redirect_ipv4)
-        || redirect_ipv4 == 0) {
-        logger << log4cpp::Priority::ERROR << "GoBGP FlowSpec ADD failed because configured redirect IPv4 is invalid";
-        return false;
-    }
-
-    return true;
-}
-
-bool get_configured_gobgp_flowspec_redirect_rt(uint32_t& redirect_rt_as, uint32_t& redirect_rt_value) {
-    if (!parse_gobgp_flowspec_redirect_rt(fastnetmon_global_configuration.gobgp_flowspec_redirect_rt,
-                                          redirect_rt_as, redirect_rt_value)) {
-        logger << log4cpp::Priority::ERROR << "GoBGP FlowSpec ADD failed because configured Route Target redirect is invalid";
-        return false;
-    }
-
     return true;
 }
 
@@ -232,27 +204,8 @@ void gobgp_ban_manage_flowspec_ipv4(GrpcClient& gobgp_client,
         return;
     }
 
-    bgp_flow_spec_action_types_t flow_spec_action;
-    if (!get_configured_gobgp_flowspec_action(flow_spec_action)) {
-        return;
-    }
-
-    uint32_t redirect_ipv4 = 0;
-    if (flow_spec_action == bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT
-        && !get_configured_gobgp_flowspec_redirect_ipv4(redirect_ipv4)) {
-        return;
-    }
-
-    uint32_t redirect_rt_as = 0;
-    uint32_t redirect_rt_value = 0;
-    if (flow_spec_action == bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT_VRF
-        && !get_configured_gobgp_flowspec_redirect_rt(redirect_rt_as, redirect_rt_value)) {
-        return;
-    }
-
     flow_spec_rule_t flow_spec_rule =
-        build_gobgp_flowspec_ipv4_rule(client_ip, current_attack, redirect_ipv4, selected_destination_port, flow_spec_action,
-                                       redirect_rt_as, redirect_rt_value);
+        build_gobgp_flowspec_ipv4_rule(client_ip, current_attack, flowspec_action_settings, selected_destination_port);
     gobgp_flowspec_rule_key_t rule_key;
 
     if (!build_gobgp_flowspec_rule_key(flow_spec_rule, rule_key)) {
@@ -271,6 +224,15 @@ void gobgp_ban_manage_flowspec_ipv4(GrpcClient& gobgp_client,
 }
 
 } // namespace
+
+bool gobgp_validate_flowspec_actions(const configuration_map_t& options, bool flowspec_enabled) {
+    std::string error;
+    if (!parse_gobgp_flowspec_action_settings(options, flowspec_enabled, flowspec_action_settings, error)) {
+        logger << log4cpp::Priority::ERROR << "Configuration error: " << error;
+        return false;
+    }
+    return true;
+}
 
 void gobgp_action_init() {
     logger << log4cpp::Priority::INFO << "GoBGP action module loaded";
@@ -323,18 +285,6 @@ void gobgp_action_init() {
         fastnetmon_global_configuration.gobgp_community_subnet_ipv6 = configuration_map["gobgp_community_subnet_ipv6"];
     }
 
-    if (configuration_map.count("gobgp_flowspec_redirect_ipv4")) {
-        fastnetmon_global_configuration.gobgp_flowspec_redirect_ipv4 = configuration_map["gobgp_flowspec_redirect_ipv4"];
-    }
-
-    if (configuration_map.count("gobgp_flowspec_action")) {
-        fastnetmon_global_configuration.gobgp_flowspec_action = configuration_map["gobgp_flowspec_action"];
-    }
-
-    if (configuration_map.count("gobgp_flowspec_redirect_rt")) {
-        fastnetmon_global_configuration.gobgp_flowspec_redirect_rt = configuration_map["gobgp_flowspec_redirect_rt"];
-    }
-
     if (configuration_map.count("gobgp_flowspec_notify_script_path")) {
         fastnetmon_global_configuration.gobgp_flowspec_notify_script_path =
             configuration_map["gobgp_flowspec_notify_script_path"];
@@ -350,33 +300,7 @@ void gobgp_action_init() {
             configuration_map["gobgp_flowspec_rule_refresh"] == "on";
     }
 
-    bgp_flow_spec_action_types_t flow_spec_action;
-    if (!get_configured_gobgp_flowspec_action(flow_spec_action)) {
-        exit(1);
-    }
-
     if (fastnetmon_global_configuration.gobgp_flowspec) {
-        if (flow_spec_action == bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT) {
-            uint32_t redirect_ipv4 = 0;
-            if (!convert_ip_as_string_to_uint_safe(fastnetmon_global_configuration.gobgp_flowspec_redirect_ipv4, redirect_ipv4)
-                || redirect_ipv4 == 0) {
-                logger << log4cpp::Priority::ERROR
-                       << "Configuration error: gobgp_flowspec=on with gobgp_flowspec_action=redirect requires a non-zero valid IPv4 "
-                          "gobgp_flowspec_redirect_ipv4";
-                exit(1);
-            }
-        } else if (flow_spec_action == bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT_VRF) {
-            uint32_t redirect_rt_as = 0;
-            uint32_t redirect_rt_value = 0;
-            if (!parse_gobgp_flowspec_redirect_rt(fastnetmon_global_configuration.gobgp_flowspec_redirect_rt,
-                                                  redirect_rt_as, redirect_rt_value)) {
-                logger << log4cpp::Priority::ERROR
-                       << "Configuration error: gobgp_flowspec=on with gobgp_flowspec_action=redirect-vrf requires a valid "
-                          "gobgp_flowspec_redirect_rt Route Target";
-                exit(1);
-            }
-        }
-
         uint64_t parsed_value = 0;
         if (configuration_map.count("gobgp_flowspec_port_min_samples")
             && !parse_positive_gobgp_flowspec_option("gobgp_flowspec_port_min_samples",
@@ -727,27 +651,6 @@ void gobgp_flowspec_refresh_manage_ipv4(
     }
 
     boost::thread refresh_thread([client_ip, protocol_results]() {
-        bgp_flow_spec_action_types_t flow_spec_action;
-        if (!get_configured_gobgp_flowspec_action(flow_spec_action)) {
-            gobgp_flowspec_lifecycle.finish_refresh_capture(client_ip);
-            return;
-        }
-
-        uint32_t redirect_ipv4 = 0;
-        if (flow_spec_action == bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT
-            && !get_configured_gobgp_flowspec_redirect_ipv4(redirect_ipv4)) {
-            gobgp_flowspec_lifecycle.finish_refresh_capture(client_ip);
-            return;
-        }
-
-        uint32_t redirect_rt_as = 0;
-        uint32_t redirect_rt_value = 0;
-        if (flow_spec_action == bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT_VRF
-            && !get_configured_gobgp_flowspec_redirect_rt(redirect_rt_as, redirect_rt_value)) {
-            gobgp_flowspec_lifecycle.finish_refresh_capture(client_ip);
-            return;
-        }
-
         GrpcClient gobgp_client = GrpcClient(grpc::CreateChannel("localhost:50051", grpc::InsecureChannelCredentials()));
 
         for (const auto& protocol_result : protocol_results) {
@@ -756,8 +659,7 @@ void gobgp_flowspec_refresh_manage_ipv4(
             current_attack.attack_protocol = static_cast<unsigned int>(protocol_result.protocol);
 
             flow_spec_rule_t protocol_only_rule =
-                build_gobgp_flowspec_ipv4_rule(client_ip, current_attack, redirect_ipv4, std::nullopt, flow_spec_action,
-                                               redirect_rt_as, redirect_rt_value);
+                build_gobgp_flowspec_ipv4_rule(client_ip, current_attack, flowspec_action_settings);
             gobgp_flowspec_rule_key_t protocol_only_key;
 
             if (!build_gobgp_flowspec_rule_key(protocol_only_rule, protocol_only_key)) {
@@ -780,8 +682,7 @@ void gobgp_flowspec_refresh_manage_ipv4(
             std::vector<gobgp_flowspec_announce_request_t> port_rule_requests;
             for (const auto& candidate : protocol_result.significant_ports) {
                 flow_spec_rule_t port_rule = build_gobgp_flowspec_ipv4_rule(
-                    client_ip, current_attack, redirect_ipv4, candidate.destination_port, flow_spec_action,
-                    redirect_rt_as, redirect_rt_value);
+                    client_ip, current_attack, flowspec_action_settings, candidate.destination_port);
                 gobgp_flowspec_rule_key_t port_rule_key;
 
                 if (!build_gobgp_flowspec_rule_key(port_rule, port_rule_key)) {

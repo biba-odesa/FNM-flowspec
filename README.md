@@ -41,8 +41,11 @@ gobgp_flowspec = on
 # redirect sends matching traffic to the example scrubber address below.
 # discard removes matching traffic locally on the FlowSpec router.
 # redirect-vrf sends matching traffic to a VRF selected by the Route Target below.
-gobgp_flowspec_action = redirect
-gobgp_flowspec_redirect_ipv4 = 172.66.66.1
+gobgp_flowspec_action = discard
+gobgp_flowspec_action_tcp = redirect
+gobgp_flowspec_action_udp = discard
+gobgp_flowspec_action_icmp = discard
+gobgp_flowspec_redirect_ipv4 = 172.20.66.3
 gobgp_flowspec_redirect_rt = 65666:666
 
 gobgp_flowspec_port_detection = on
@@ -55,7 +58,11 @@ gobgp_flowspec_refresh_port_min_share_percent = 20
 gobgp_flowspec_max_port_rules_per_protocol = 4
 ```
 
-`gobgp_flowspec_action` selects the generated FlowSpec action: `redirect` uses an IPv4 redirect-to-IP extended community and requires `gobgp_flowspec_redirect_ipv4`; `discard` advertises a traffic-rate action of zero, removing matched traffic locally on the FlowSpec router and not using either redirect target; `redirect-vrf` advertises an RFC 7674 Route Target redirect and requires `gobgp_flowspec_redirect_rt`. `172.66.66.1` and `65666:666` are examples only; configure values appropriate for your network. `gobgp_flowspec_port_detection` enables TCP/UDP port analysis, `gobgp_flowspec_port_min_samples` sets the minimum trusted sample count, and `gobgp_flowspec_port_dominance_percent` controls initial dominant-port selection. `gobgp_flowspec_rule_refresh` and its interval enable refresh while a victim remains banned. `gobgp_flowspec_refresh_port_min_share_percent` controls additional refresh ports, while `gobgp_flowspec_max_port_rules_per_protocol` controls escalation to a protocol-only rule.
+The built-in FlowSpec action changed from `redirect` to `discard`. An explicit TCP, UDP, or ICMP override takes precedence over `gobgp_flowspec_action`. Omitted overrides and destination-only rules use the global action, or the built-in default if it is omitted. Set `gobgp_flowspec_action = redirect` explicitly to preserve redirect behavior when upgrading a configuration that relied on the old default.
+
+Each action setting accepts `discard` (traffic-rate zero), `redirect` (IPv4 redirect-to-IP), or `redirect-vrf` (RFC 7674 Route Target redirect). With FlowSpec enabled, any effective `redirect` requires `gobgp_flowspec_redirect_ipv4` and any effective `redirect-vrf` requires `gobgp_flowspec_redirect_rt`. The global fallback counts because it applies to destination-only rules. `172.20.66.3` and `65666:666` are examples. The configuration above redirects TCP and discards UDP and ICMP.
+
+`gobgp_flowspec_port_detection` enables TCP/UDP port analysis, `gobgp_flowspec_port_min_samples` sets the minimum trusted sample count, and `gobgp_flowspec_port_dominance_percent` controls initial dominant-port selection. `gobgp_flowspec_rule_refresh` and its interval enable refresh while a victim remains banned. `gobgp_flowspec_refresh_port_min_share_percent` controls additional refresh ports, while `gobgp_flowspec_max_port_rules_per_protocol` controls escalation to a protocol-only rule.
 
 `redirect-vrf` has the following router-side model:
 

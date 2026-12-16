@@ -9,6 +9,7 @@
 #include <vector>
 
 void gobgp_action_init();
+bool gobgp_validate_flowspec_actions(const configuration_map_t& options, bool flowspec_enabled);
 void gobgp_action_shutdown();
 void gobgp_ban_manage(const std::string& action,
                       bool ipv6,

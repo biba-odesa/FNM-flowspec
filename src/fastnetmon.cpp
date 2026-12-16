@@ -617,6 +617,17 @@ bool load_configuration_file() {
 
         boost::split(parsed_config, line, boost::is_any_of("="), boost::token_compress_on);
 
+#ifdef ENABLE_GOBGP
+        const auto separator = line.find('=');
+        const auto key = boost::algorithm::trim_copy(line.substr(0, separator));
+        if ((key == "gobgp_flowspec_action" || key == "gobgp_flowspec_action_tcp" ||
+             key == "gobgp_flowspec_action_udp" || key == "gobgp_flowspec_action_icmp") &&
+            (separator == std::string::npos || separator != line.rfind('='))) {
+            logger << log4cpp::Priority::ERROR << "Configuration error: expected " << key << " = <action>";
+            return false;
+        }
+#endif
+
         if (parsed_config.size() == 2) {
             boost::algorithm::trim(parsed_config[0]);
             boost::algorithm::trim(parsed_config[1]);
@@ -705,6 +716,9 @@ bool load_configuration_file() {
 
     if (fastnetmon_global_configuration.gobgp_flowspec && !fastnetmon_global_configuration.gobgp) {
         logger << log4cpp::Priority::ERROR << "Configuration error: gobgp_flowspec=on requires gobgp=on";
+        exit(1);
+    }
+    if (!gobgp_validate_flowspec_actions(configuration_map, fastnetmon_global_configuration.gobgp_flowspec)) {
         exit(1);
     }
 #endif
