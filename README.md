@@ -29,6 +29,8 @@ FastNetMon -> GoBGP gRPC API -> BGP FlowSpec-capable routers
 
 FlowSpec is intended to complement the existing RTBH and ExaBGP mechanisms. FastNetMon creates and withdraws FlowSpec paths dynamically through GoBGP's gRPC API. The UUID returned by GoBGP AddPath is retained in memory and used for the exact DeletePath withdrawal.
 
+For manual IPv4 redirect-to-IP announcements and UUID-based withdrawals, see the [FlowSpec management utility](tools/flowspec-test/README.md).
+
 Supported IPv4 matches are destination-only, TCP/UDP/ICMP protocol-only, and TCP/UDP destination-port rules. During the initial BAN, TCP and UDP use dominant destination-port classification; the default weighted dominance threshold is 70%. While a victim remains banned, optional active refresh uses current protocol PPS admission plus a fresh packet capture. It can add multiple significant TCP or UDP ports, each at the default 20% weighted sample share.
 
 Port-specific rules are limited independently for each victim and protocol. The default maximum is four TCP ports and four UDP ports. If newly significant ports would exceed that limit, FastNetMon first installs a protocol-only rule, waits for successful GoBGP AddPath, then removes redundant port-specific rules. A failed protocol-only AddPath leaves the existing port rules in place. TCP and UDP lifecycles are independent; ICMP remains protocol-only. UNBAN withdraws all FlowSpec paths for the victim.

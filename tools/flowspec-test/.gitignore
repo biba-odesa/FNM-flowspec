@@ -1,0 +1,7 @@
+/build/
+/flowspec-test
+/flowspec-test.lock
+/flowspec-test.uuids
+/flowspec-test.uuids.new
+/rule-*.uuid
+/rule-*.uuid.new
