@@ -30,6 +30,7 @@
 
 
 #include "../gobgp_client/gobgp.grpc.pb.h"
+#include <gobgp_v4.grpc.pb.h>
 
 #ifdef _WIN32
 
@@ -63,5 +64,8 @@ class GrpcClient {
     bool AnnounceUnicastPrefixLowLevelIPv6(const IPv6UnicastAnnounce& unicast_ipv6_announce, bool is_withdrawal);
 
     private:
+    grpc::Status add_path(const apipb::AddPathRequest& request, apipb::AddPathResponse& response);
+    grpc::Status delete_path(const apipb::DeletePathRequest& request);
+    std::unique_ptr<api::GoBgpService::Stub> stub_v4_;
     std::unique_ptr<apipb::GobgpApi::Stub> stub_;
 };

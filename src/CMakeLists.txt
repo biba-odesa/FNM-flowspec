@@ -763,6 +763,17 @@ if (ENABLE_GOBGP_SUPPORT)
 
     message(STATUS "Protoc return code for gobgp.proto and attribute.proto Protobuf: ${PROTOC_RETURN_CODE} std err: ${PROTOC_STDERR}")
 
+    set(GOBGP_V4_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/gobgp_v4")
+    file(MAKE_DIRECTORY "${GOBGP_V4_GENERATED_DIR}")
+    include_directories("${GOBGP_V4_GENERATED_DIR}")
+    execute_process(COMMAND ${Protobuf_PROTOC_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/gobgp_client
+                    --cpp_out=${GOBGP_V4_GENERATED_DIR} --grpc_out=${GOBGP_V4_GENERATED_DIR}
+                    --plugin=protoc-gen-grpc=${GRPC_CPP_PLUGIN} ${PROJECT_SOURCE_DIR}/gobgp_client/gobgp_v4.proto
+                    RESULT_VARIABLE GOBGP_V4_PROTOC_RESULT)
+    if(NOT GOBGP_V4_PROTOC_RESULT EQUAL 0)
+        message(FATAL_ERROR "Failed to generate GoBGP v4 protobuf and gRPC bindings")
+    endif()
+
     message(STATUS "Building Protobuf bindings for C++ for Flow Data")
 
     execute_process(COMMAND ${Protobuf_PROTOC_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/traffic_output_formats/protobuf --cpp_out=${PROJECT_SOURCE_DIR}/traffic_output_formats/protobuf ${PROJECT_SOURCE_DIR}/traffic_output_formats/protobuf/traffic_data.proto ERROR_VARIABLE PROTOC_STDERR RESULT_VARIABLE PROTOC_RETURN_CODE OUTPUT_STRIP_TRAILING_WHITESPACE)
@@ -776,8 +787,8 @@ if (ENABLE_GOBGP_SUPPORT)
     target_link_libraries(protobuf_traffic_format traffic_data_library)
 
     # Build gRPC and protocol buffers libraries and link they to gobgp_action
-    add_library(gobgp_api_client_pb_cc STATIC gobgp_client/gobgp.pb.cc)
-    add_library(gobgp_api_client_grpc_pb_cc STATIC gobgp_client/gobgp.grpc.pb.cc)
+    add_library(gobgp_api_client_pb_cc STATIC gobgp_client/gobgp.pb.cc "${GOBGP_V4_GENERATED_DIR}/gobgp_v4.pb.cc")
+    add_library(gobgp_api_client_grpc_pb_cc STATIC gobgp_client/gobgp.grpc.pb.cc "${GOBGP_V4_GENERATED_DIR}/gobgp_v4.grpc.pb.cc")
 
     # It does not work without on Windows but works fine on *nix
     if (${CMAKE_SYSTEM_NAME} STREQUAL "Windows")

@@ -49,8 +49,57 @@ unsigned int gobgp_client_connection_timeout = 5;
 
 extern log4cpp::Category& logger;
 
-GrpcClient::GrpcClient(std::shared_ptr<grpc::Channel> channel) : stub_(apipb::GobgpApi::NewStub(channel)) {
+GrpcClient::GrpcClient(std::shared_ptr<grpc::Channel> channel)
+    : stub_v4_(api::GoBgpService::NewStub(channel)), stub_(apipb::GobgpApi::NewStub(channel)) {}
 
+grpc::Status GrpcClient::add_path(const apipb::AddPathRequest& request, apipb::AddPathResponse& response) {
+    const auto deadline = std::chrono::system_clock::now() + std::chrono::seconds(gobgp_client_connection_timeout);
+    grpc::ClientContext context_v4;
+    context_v4.set_deadline(deadline);
+
+    api::AddPathRequest request_v4;
+    request_v4.set_table_type(api::TABLE_TYPE_GLOBAL);
+    request_v4.set_vrf_id(request.vrf_id());
+    const auto& path = request.path();
+    auto* path_v4 = request_v4.mutable_path();
+    path_v4->set_is_withdraw(path.is_withdraw());
+    path_v4->mutable_family()->set_afi(static_cast<api::Family::Afi>(path.family().afi()));
+    path_v4->mutable_family()->set_safi(static_cast<api::Family::Safi>(path.family().safi()));
+    path_v4->set_nlri_binary(path.nlri_binary());
+    *path_v4->mutable_pattrs_binary() = path.pattrs_binary();
+
+    api::AddPathResponse response_v4;
+    const auto status = stub_v4_->AddPath(&context_v4, request_v4, &response_v4);
+    // A missing RPC is safe to retry on v3; other failures may have applied the request.
+    if (status.error_code() != grpc::StatusCode::UNIMPLEMENTED) {
+        if (status.ok()) {
+            response.set_uuid(response_v4.uuid());
+        }
+        return status;
+    }
+    grpc::ClientContext context;
+    context.set_deadline(deadline);
+    return stub_->AddPath(&context, request, &response);
+}
+
+grpc::Status GrpcClient::delete_path(const apipb::DeletePathRequest& request) {
+    const auto deadline = std::chrono::system_clock::now() + std::chrono::seconds(gobgp_client_connection_timeout);
+    grpc::ClientContext context_v4;
+    context_v4.set_deadline(deadline);
+
+    api::DeletePathRequest request_v4;
+    request_v4.set_table_type(api::TABLE_TYPE_GLOBAL);
+    request_v4.set_vrf_id(request.vrf_id());
+    request_v4.set_uuid(request.uuid());
+    api::DeletePathResponse response_v4;
+    const auto status = stub_v4_->DeletePath(&context_v4, request_v4, &response_v4);
+    if (status.error_code() != grpc::StatusCode::UNIMPLEMENTED) {
+        return status;
+    }
+    grpc::ClientContext context;
+    context.set_deadline(deadline);
+    google::protobuf::Empty response;
+    return stub_->DeletePath(&context, request, &response);
 }
 
 
@@ -103,17 +152,10 @@ bool GrpcClient::AnnounceCommonPrefix(dynamic_binary_buffer_t binary_nlri,
     request.set_table_type(apipb::TableType::GLOBAL);
     request.set_allocated_path(current_path);
 
-    grpc::ClientContext context;
-
-    // Set timeout for API
-    std::chrono::system_clock::time_point deadline =
-        std::chrono::system_clock::now() + std::chrono::seconds(gobgp_client_connection_timeout);
-    context.set_deadline(deadline);
-
     apipb::AddPathResponse response;
 
     // Don't be confused by name, it also can withdraw announces
-    auto status = stub_->AddPath(&context, request, &response);
+    auto status = add_path(request, response);
 
     if (!status.ok()) {
         logger << log4cpp::Priority::ERROR << "AddPath request to BGP daemon failed with code: " << status.error_code()
@@ -171,13 +213,8 @@ bool GrpcClient::AnnounceFlowSpecIPv4(const flow_spec_rule_t& flow_spec_rule, st
     request.set_vrf_id("");
     request.set_allocated_path(current_path);
 
-    grpc::ClientContext context;
-    std::chrono::system_clock::time_point deadline =
-        std::chrono::system_clock::now() + std::chrono::seconds(gobgp_client_connection_timeout);
-    context.set_deadline(deadline);
-
     apipb::AddPathResponse response;
-    auto status = stub_->AddPath(&context, request, &response);
+    auto status = add_path(request, response);
 
     if (!status.ok()) {
         logger << log4cpp::Priority::ERROR << "AddPath request to BGP daemon failed with code: " << status.error_code()
@@ -200,13 +237,7 @@ bool GrpcClient::WithdrawFlowSpecIPv4(const std::string& add_path_uuid) {
     request.set_vrf_id("");
     request.set_uuid(add_path_uuid);
 
-    grpc::ClientContext context;
-    std::chrono::system_clock::time_point deadline =
-        std::chrono::system_clock::now() + std::chrono::seconds(gobgp_client_connection_timeout);
-    context.set_deadline(deadline);
-
-    google::protobuf::Empty response;
-    auto status = stub_->DeletePath(&context, request, &response);
+    auto status = delete_path(request);
 
     if (!status.ok()) {
         logger << log4cpp::Priority::ERROR << "DeletePath request to BGP daemon failed with code: " << status.error_code()
