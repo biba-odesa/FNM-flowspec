@@ -1246,6 +1246,12 @@ void call_blackhole_actions_per_host(attack_action_t attack_action,
         action_name = "unban";
     }
 
+#ifdef ENABLE_GOBGP
+    if (ipv4 && fastnetmon_global_configuration.gobgp) {
+        gobgp_flowspec_prepare_ipv4_action(client_ip, current_attack, attack_action == attack_action_t::unban);
+    }
+#endif
+
     std::string simple_packets_dump;
     print_simple_packet_buffer_to_string(simple_packets_buffer, simple_packets_dump);
 
@@ -2764,11 +2770,15 @@ void execute_ipv4_ban(uint32_t client_ip,
     extern blackhole_ban_list_t<uint32_t> ban_list_ipv4;
 
     // Execute ban actions
-    ban_list_ipv4.add_to_blackhole(client_ip, current_attack);
+    attack_details_t saved_attack = current_attack;
+#ifdef ENABLE_GOBGP
+    gobgp_flowspec_tag_ipv4_ban(saved_attack);
+#endif
+    ban_list_ipv4.add_to_blackhole(client_ip, saved_attack);
 
     subnet_ipv6_cidr_mask_t zero_ipv6_address;
 
-    call_blackhole_actions_per_host(attack_action_t::ban, client_ip, zero_ipv6_address, false, current_attack,
+    call_blackhole_actions_per_host(attack_action_t::ban, client_ip, zero_ipv6_address, false, saved_attack,
                                     attack_detection_source_t::Automatic, flow_attack_details, simple_packets_buffer,
                                     raw_packets_buffer);
 }
@@ -3094,6 +3104,7 @@ void check_traffic_buckets() {
 
 #ifdef ENABLE_GOBGP
         schedule_gobgp_flowspec_refresh_captures();
+        gobgp_flowspec_retry();
 #endif
 
         process_filled_buckets_ipv6();

@@ -23,3 +23,7 @@ void gobgp_flowspec_refresh_manage_ipv4(uint32_t client_ip,
                                         const std::vector<gobgp_flowspec_refresh_protocol_result_t>& protocol_results);
 bool gobgp_flowspec_refresh_begin_ipv4_capture(uint32_t client_ip);
 void gobgp_flowspec_refresh_complete_ipv4_capture(uint32_t client_ip);
+void gobgp_flowspec_retry();
+
+void gobgp_flowspec_prepare_ipv4_action(uint32_t ip, const attack_details_t& attack, bool withdraw);
+void gobgp_flowspec_tag_ipv4_ban(attack_details_t& attack);

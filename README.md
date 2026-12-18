@@ -74,6 +74,23 @@ FastNetMon / GoBGP -- FlowSpec RT Redirect target:65666:666 --> Router --> match
 
 If the matching VRF has no usable route, matching traffic may become unreachable or be dropped according to router forwarding behavior. If the VRF has a route or default route toward a scrubber, matching traffic is forwarded according to that VRF routing table. Support and forwarding behavior are platform- and software-dependent; verify the feature on the target router before enabling enforcement.
 
+GoBGP 4.12.0 or a compatible 4.x release is required. The gRPC client uses the v4 API.
+
+### Symmetric redirect for scrubber gate mode
+
+Symmetric redirect is disabled by default. Enable it individually for TCP, UDP or destination-only rules with `gobgp_flowspec_symmetric_redirect_tcp`, `gobgp_flowspec_symmetric_redirect_udp` and `gobgp_flowspec_symmetric_redirect_default`. Each enabled option requires its corresponding `_ip` IPv4 reverse next hop. For example:
+
+```ini
+gobgp_flowspec_symmetric_redirect_tcp = on
+gobgp_flowspec_symmetric_redirect_tcp_ip = 172.20.66.5
+```
+
+The reverse next hop is an example. Only effective redirect-to-IP rules have a reverse path. The reverse matches the victim source prefix and the original destination port as source port. ICMP, discard and VRF redirects remain single rules. FastNetMon installs the reverse path first, then the forward path, retaining separate UUIDs. Refresh and escalation use logical attack rules for port limits. A confirmed broader pair precedes cleanup of narrower pairs. A failed pair triggers sticky discard fallback for the victim and protocol until UNBAN, with retries at 30-second intervals. Forward action changes use UUID deletion before a new AddPath. UNBAN cancels pending additions and retries cleanup.
+
+GoBGP v4.12.0 ListPath does not expose the AddPath UUID. If an AddPath response is lost and the NLRI remains present, ownership cannot be established automatically. The lifecycle retains the unresolved operation and blocks conflicting additions. An operator must reconcile it. Coordinate writers to the same NLRI because RIB inspection and AddPath are separate operations. Successful RPCs establish acceptance by GoBGP; verify forwarding on the receiving router independently.
+
+See [the manual FlowSpec utility](tools/flowspec-test/README.md) for explicit forward and reverse rule examples.
+
 For operational safety, first test FlowSpec against a peer or router policy that accepts and observes generated NLRI without installing a forwarding action. Enable redirect or discard enforcement only after validating the generated rules and router policy.
 
 Project 

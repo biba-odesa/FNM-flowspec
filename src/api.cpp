@@ -7,6 +7,9 @@
 #include "attack_details.hpp"
 
 #include "ban_list.hpp"
+#ifdef ENABLE_GOBGP
+#include "actions/gobgp_action.hpp"
+#endif
 
 ::grpc::Status FastnetmonApiServiceImpl::GetBanlist(::grpc::ServerContext* context,
                                             const ::fastnetmoninternal::BanListRequest* request,
@@ -108,6 +111,9 @@
             return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "This IP does not belong to our subnets");
         }
 
+#ifdef ENABLE_GOBGP
+        gobgp_flowspec_tag_ipv4_ban(current_attack);
+#endif
         ban_list_ipv4.add_to_blackhole(client_ip, current_attack);
     } else {
         bool parsed_ipv6 = read_ipv6_host_from_string(request->ip_address(), ipv6_address.subnet_address);

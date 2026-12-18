@@ -621,9 +621,10 @@ bool load_configuration_file() {
         const auto separator = line.find('=');
         const auto key = boost::algorithm::trim_copy(line.substr(0, separator));
         if ((key == "gobgp_flowspec_action" || key == "gobgp_flowspec_action_tcp" ||
-             key == "gobgp_flowspec_action_udp" || key == "gobgp_flowspec_action_icmp") &&
+             key == "gobgp_flowspec_action_udp" || key == "gobgp_flowspec_action_icmp" ||
+             key.rfind("gobgp_flowspec_symmetric_redirect_", 0) == 0) &&
             (separator == std::string::npos || separator != line.rfind('='))) {
-            logger << log4cpp::Priority::ERROR << "Configuration error: expected " << key << " = <action>";
+            logger << log4cpp::Priority::ERROR << "Configuration error: expected " << key << " = <value>";
             return false;
         }
 #endif

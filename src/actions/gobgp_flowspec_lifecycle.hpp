@@ -16,6 +16,7 @@ struct gobgp_flowspec_rule_key_t {
     ip_protocol_t protocol = ip_protocol_t::HOPOPT;
     bool destination_port_present = false;
     uint16_t destination_port = 0;
+    bool reverse = false;
 
     bool operator<(const gobgp_flowspec_rule_key_t& other) const;
 };

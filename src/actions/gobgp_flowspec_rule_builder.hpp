@@ -16,7 +16,14 @@ struct gobgp_flowspec_action_settings_t {
     uint32_t redirect_ipv4 = 0;
     uint32_t redirect_rt_as = 0;
     uint32_t redirect_rt_value = 0;
+    uint32_t symmetric_tcp_ipv4 = 0;
+    uint32_t symmetric_udp_ipv4 = 0;
+    uint32_t symmetric_default_ipv4 = 0;
 };
+
+// A zero reverse next hop means symmetry is disabled for that protocol.
+std::optional<flow_spec_rule_t> build_gobgp_flowspec_reverse_rule(
+    const flow_spec_rule_t& forward, const gobgp_flowspec_action_settings_t& settings);
 
 bool parse_gobgp_flowspec_action_settings(const configuration_map_t& options,
                                          bool flowspec_enabled,

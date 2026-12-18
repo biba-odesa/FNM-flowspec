@@ -10,6 +10,8 @@
 #include "gobgp_log_formatter.hpp"
 #include "gobgp_flowspec_notification_formatter.hpp"
 #include "gobgp_flowspec_rule_builder.hpp"
+#include "gobgp_flowspec_symmetric.hpp"
+#include "../ban_list.hpp"
 
 #include "../gobgp_client/gobgp_client.hpp"
 
@@ -22,6 +24,7 @@
 #include <boost/thread.hpp>
 
 extern fastnetmon_configuration_t fastnetmon_global_configuration;
+extern blackhole_ban_list_t<uint32_t> ban_list_ipv4;
 
 bool exec_with_stdin_params(std::string cmd, std::string params);
 
@@ -31,6 +34,113 @@ namespace {
 // so reconciliation with already installed GoBGP FlowSpec paths is intentionally not implemented yet.
 gobgp_flowspec_lifecycle_t gobgp_flowspec_lifecycle;
 gobgp_flowspec_action_settings_t flowspec_action_settings;
+
+// Per-victim operation locks serialize RPCs, while the registry lock only
+// protects handle lookup. UNBAN cancels the victim before waiting on its lock.
+struct symmetric_victim_t {
+    std::mutex operation_mutex;
+    std::atomic<bool> active{true};
+    std::atomic<bool> initial_reserved{false};
+    uint64_t generation = 0;
+    gobgp_flowspec_symmetric_t state;
+    std::optional<gobgp_flowspec_port_classifier_result_t> initial_classifier;
+    std::optional<gobgp_flowspec_rule_key_t> initial_key;
+    std::map<std::pair<gobgp_flowspec_rule_key_t, std::string>, std::chrono::steady_clock::time_point> failure_notifications;
+};
+std::mutex symmetric_registry_mutex;
+std::map<uint32_t, std::shared_ptr<symmetric_victim_t>> symmetric_victims;
+
+std::map<uint32_t, std::shared_ptr<symmetric_victim_t>> symmetric_captures;
+
+bool symmetric_enabled() {
+    using action_t = bgp_flow_spec_action_types_t;
+    const auto& s = flowspec_action_settings;
+    return (s.symmetric_tcp_ipv4 && s.tcp.value_or(s.fallback) == action_t::FLOW_SPEC_ACTION_REDIRECT) ||
+           (s.symmetric_udp_ipv4 && s.udp.value_or(s.fallback) == action_t::FLOW_SPEC_ACTION_REDIRECT) ||
+           (s.symmetric_default_ipv4 && s.fallback == action_t::FLOW_SPEC_ACTION_REDIRECT);
+}
+
+std::shared_ptr<symmetric_victim_t> symmetric_victim(uint32_t ip) {
+    std::lock_guard<std::mutex> lock(symmetric_registry_mutex);
+    auto it = symmetric_victims.find(ip);
+    return it == symmetric_victims.end() ? nullptr : it->second;
+}
+
+bool current_ban(uint32_t ip, const symmetric_victim_t& victim) {
+    attack_details_t details;
+    return victim.active.load() && ban_list_ipv4.get_blackhole_details(ip, details) &&
+           details.gobgp_flowspec_generation == victim.generation;
+}
+
+void symmetric_report(uint32_t ip, symmetric_victim_t& victim, const std::string& status,
+                      const flow_spec_rule_t& rule, const std::string& uuid) {
+    const bool failure = status.find("failed") != std::string::npos || status.find("blocked") != std::string::npos ||
+                         status.find("pending") != std::string::npos || status.find("CRITICAL") != std::string::npos;
+    const bool is_delete = status.rfind("DELETE", 0) == 0;
+    std::string details;
+    if (status == "ADD success" || status == "Symmetric pair ADD success") {
+        gobgp_flowspec_rule_key_t key;
+        build_gobgp_flowspec_rule_key(rule, key);
+        const bool initial = victim.initial_key && !(key < *victim.initial_key) && !(*victim.initial_key < key);
+        details = format_gobgp_flowspec_add_success_notification(rule, uuid,
+            initial ? victim.initial_classifier : std::nullopt);
+        if (status == "Symmetric pair ADD success") {
+            const auto& reverse = victim.state.rules().at(key).reverse;
+            details += "Symmetric pair ADD success\nReverse rule: " + format_gobgp_flowspec_rule(reverse->rule) +
+                       "\nReverse UUID: " + format_gobgp_uuid_as_hex(reverse->uuid) + "\n";
+        }
+    } else if (status == "DELETE success") {
+        details = format_gobgp_flowspec_delete_success_notification(rule, uuid);
+    } else {
+        details = "FlowSpec " + status + "\nRule: " + format_gobgp_flowspec_rule(rule) +
+                  "\nUUID: " + format_gobgp_uuid_as_hex(uuid) + "\n";
+    }
+    logger << (failure ? log4cpp::Priority::ERROR : log4cpp::Priority::INFO) << details;
+    const auto& script = fastnetmon_global_configuration.gobgp_flowspec_notify_script_path;
+    if (!script.empty() && status != "ADD attempt" && status != "DELETE attempt") {
+        if (failure) {
+            gobgp_flowspec_rule_key_t key;
+            if (!build_gobgp_flowspec_rule_key(rule, key)) return;
+            // Keep retry errors visible in logs; bound repeated external alerts.
+            const auto error_position = status.find(" error=");
+            const auto category = status.substr(0, error_position);
+            auto& last = victim.failure_notifications[{key, category}];
+            const auto now = std::chrono::steady_clock::now();
+            if (last != std::chrono::steady_clock::time_point{} && now - last < std::chrono::minutes(5)) return;
+            last = now;
+        }
+        const std::string event = is_delete ? "delete" : "add";
+        try {
+            boost::thread notification(exec_with_stdin_params,
+                script + " " + event + " " + convert_ip_as_uint_to_string(ip), details);
+            notification.detach();
+        } catch (const std::exception& error) {
+            logger << log4cpp::Priority::ERROR << "Cannot schedule FlowSpec notification: " << error.what();
+        }
+    }
+}
+
+void tick_symmetric(GrpcClient& client, uint32_t ip, symmetric_victim_t& victim) {
+    const gobgp_flowspec_symmetric_t::transport_t transport{
+        [&](const flow_spec_rule_t& rule) { return client.HasFlowSpecIPv4(rule); },
+        [&](const flow_spec_rule_t& rule, std::string& uuid) { return client.AnnounceFlowSpecIPv4(rule, uuid); },
+        [&](const std::string& uuid) { return client.WithdrawFlowSpecIPv4(uuid); },
+        [&] { return client.LastError(); }
+    };
+    const auto active = [&] { return current_ban(ip, victim); };
+    const auto report = [&](const std::string& status, const flow_spec_rule_t& rule, const std::string& uuid) {
+        symmetric_report(ip, victim, status, rule, uuid);
+    };
+    victim.state.tick(transport, active, report, std::chrono::steady_clock::now());
+}
+
+void add_symmetric(GrpcClient& client, uint32_t ip, symmetric_victim_t& victim,
+                   const flow_spec_rule_t& rule, bool escalation = false) {
+    gobgp_flowspec_rule_key_t key;
+    if (!build_gobgp_flowspec_rule_key(rule, key) || !victim.active.load()) return;
+    victim.state.add_rule(key, rule, build_gobgp_flowspec_reverse_rule(rule, flowspec_action_settings), escalation);
+    tick_symmetric(client, ip, victim);
+}
 
 bool parse_positive_gobgp_flowspec_option(const std::string& option_name,
                                           const std::string& option_value,
@@ -177,6 +287,27 @@ void gobgp_ban_manage_flowspec_ipv4(GrpcClient& gobgp_client,
                                     const attack_details_t& current_attack,
                                     std::optional<uint16_t> selected_destination_port,
                                     const std::optional<gobgp_flowspec_port_classifier_result_t>& classifier_result) {
+    if (symmetric_enabled()) {
+        auto victim = symmetric_victim(client_ip);
+        if (!victim || victim->generation != current_attack.gobgp_flowspec_generation) return;
+        if (is_withdrawal) victim->active.store(false);
+        std::lock_guard<std::mutex> lock(victim->operation_mutex);
+        if (is_withdrawal) {
+            victim->state.unban();
+            tick_symmetric(gobgp_client, client_ip, *victim);
+        } else {
+            const auto rule = build_gobgp_flowspec_ipv4_rule(client_ip, current_attack, flowspec_action_settings,
+                                                           selected_destination_port);
+            gobgp_flowspec_rule_key_t key;
+            if (build_gobgp_flowspec_rule_key(rule, key)) {
+                victim->initial_key = key;
+                victim->initial_classifier = classifier_result;
+            }
+            add_symmetric(gobgp_client, client_ip, *victim, rule);
+            victim->initial_reserved.store(true);
+        }
+        return;
+    }
     if (is_withdrawal) {
         gobgp_flowspec_withdraw_start_result_t withdraw_start = gobgp_flowspec_lifecycle.begin_withdraw_for_victim(client_ip);
 
@@ -646,11 +777,17 @@ void gobgp_flowspec_refresh_manage_ipv4(
     const std::vector<gobgp_flowspec_refresh_protocol_result_t>& protocol_results) {
     if (!fastnetmon_global_configuration.gobgp || !fastnetmon_global_configuration.gobgp_flowspec
         || !fastnetmon_global_configuration.gobgp_flowspec_rule_refresh || protocol_results.empty()) {
-        gobgp_flowspec_lifecycle.finish_refresh_capture(client_ip);
+        gobgp_flowspec_refresh_complete_ipv4_capture(client_ip);
         return;
     }
 
-    boost::thread refresh_thread([client_ip, protocol_results]() {
+    std::shared_ptr<symmetric_victim_t> capture_victim;
+    if (symmetric_enabled()) {
+        std::lock_guard<std::mutex> lock(symmetric_registry_mutex);
+        auto it = symmetric_captures.find(client_ip);
+        if (it != symmetric_captures.end()) capture_victim = it->second;
+    }
+    boost::thread refresh_thread([client_ip, protocol_results, capture_victim]() {
         GrpcClient gobgp_client = GrpcClient(grpc::CreateChannel("localhost:50051", grpc::InsecureChannelCredentials()));
 
         for (const auto& protocol_result : protocol_results) {
@@ -665,6 +802,36 @@ void gobgp_flowspec_refresh_manage_ipv4(
             if (!build_gobgp_flowspec_rule_key(protocol_only_rule, protocol_only_key)) {
                 logger << log4cpp::Priority::ERROR << "GoBGP FlowSpec refresh ADD failed because the generated rule has an invalid identity "
                        << format_gobgp_flowspec_rule(protocol_only_rule);
+                continue;
+            }
+
+            if (symmetric_enabled()) {
+                auto victim = capture_victim;
+                if (!victim) continue;
+                std::lock_guard<std::mutex> lock(victim->operation_mutex);
+                if (!current_ban(client_ip, *victim)) continue;
+                if (protocol_result.protocol == ip_protocol_t::ICMP) {
+                    add_symmetric(gobgp_client, client_ip, *victim, protocol_only_rule);
+                    continue;
+                }
+                std::vector<gobgp_flowspec_announce_request_t> ports;
+                for (const auto& candidate : protocol_result.significant_ports) {
+                    auto rule = build_gobgp_flowspec_ipv4_rule(client_ip, current_attack, flowspec_action_settings,
+                                                               candidate.destination_port);
+                    gobgp_flowspec_rule_key_t key;
+                    if (build_gobgp_flowspec_rule_key(rule, key)) ports.push_back({key, rule});
+                }
+                const auto plan = victim->state.plan_refresh({protocol_only_key, protocol_only_rule}, ports,
+                    fastnetmon_global_configuration.gobgp_flowspec_max_port_rules_per_protocol);
+                logger << log4cpp::Priority::INFO << "GoBGP FlowSpec symmetric refresh "
+                       << format_gobgp_flowspec_rule(protocol_only_rule)
+                       << " existing_ports=" << plan.existing_port_rule_count
+                       << " new_ports=" << plan.new_port_rule_count
+                       << " escalation=" << (plan.action == gobgp_flowspec_refresh_protocol_action_t::escalate_protocol_only);
+                for (const auto& request : plan.announce_requests) {
+                    add_symmetric(gobgp_client, client_ip, *victim, request.flow_spec_rule,
+                        plan.action == gobgp_flowspec_refresh_protocol_action_t::escalate_protocol_only);
+                }
                 continue;
             }
 
@@ -738,15 +905,82 @@ void gobgp_flowspec_refresh_manage_ipv4(
             }
         }
 
-        gobgp_flowspec_lifecycle.finish_refresh_capture(client_ip);
+        gobgp_flowspec_refresh_complete_ipv4_capture(client_ip);
     });
     refresh_thread.detach();
 }
 
+void gobgp_flowspec_tag_ipv4_ban(attack_details_t& attack) {
+    if (!fastnetmon_global_configuration.gobgp || !fastnetmon_global_configuration.gobgp_flowspec ||
+        !symmetric_enabled()) return;
+    static std::atomic<uint64_t> next_generation{1};
+    attack.gobgp_flowspec_generation = next_generation.fetch_add(1);
+}
+
+void gobgp_flowspec_prepare_ipv4_action(uint32_t ip, const attack_details_t& attack, bool withdraw) {
+    if (!fastnetmon_global_configuration.gobgp_flowspec || !symmetric_enabled()) return;
+    std::lock_guard<std::mutex> lock(symmetric_registry_mutex);
+    auto it = symmetric_victims.find(ip);
+    if (withdraw) {
+        if (it != symmetric_victims.end() && it->second->generation == attack.gobgp_flowspec_generation)
+            it->second->active.store(false);
+        return;
+    }
+    if (it != symmetric_victims.end()) {
+        if (it->second->generation != attack.gobgp_flowspec_generation)
+            logger << log4cpp::Priority::ERROR << "FlowSpec BAN blocked by unfinished previous mitigation";
+        return;
+    }
+    auto victim = std::make_shared<symmetric_victim_t>();
+    victim->generation = attack.gobgp_flowspec_generation;
+    if (current_ban(ip, *victim)) symmetric_victims.emplace(ip, victim);
+}
+
 bool gobgp_flowspec_refresh_begin_ipv4_capture(uint32_t client_ip) {
-    return gobgp_flowspec_lifecycle.begin_refresh_capture(client_ip);
+    if (!symmetric_enabled()) return gobgp_flowspec_lifecycle.begin_refresh_capture(client_ip);
+    std::lock_guard<std::mutex> lock(symmetric_registry_mutex);
+    const auto it = symmetric_victims.find(client_ip);
+    if (it == symmetric_victims.end() || !it->second->initial_reserved.load() ||
+        !current_ban(client_ip, *it->second)) return false;
+    if (!gobgp_flowspec_lifecycle.begin_refresh_capture(client_ip)) return false;
+    symmetric_captures.emplace(client_ip, it->second);
+    return true;
+}
+
+void gobgp_flowspec_retry() {
+    if (!symmetric_enabled()) return;
+    {
+        std::lock_guard<std::mutex> lock(symmetric_registry_mutex);
+        if (symmetric_victims.empty()) return;
+    }
+    // At most one worker; it never blocks the packet-bucket service thread.
+    static std::atomic<bool> running{false};
+    if (running.exchange(true)) return;
+    boost::thread worker([] {
+        struct reset_t { std::atomic<bool>& flag; ~reset_t() { flag.store(false); } } reset{running};
+        std::vector<std::pair<uint32_t, std::shared_ptr<symmetric_victim_t>>> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(symmetric_registry_mutex);
+            snapshot.assign(symmetric_victims.begin(), symmetric_victims.end());
+        }
+        GrpcClient client(grpc::CreateChannel("localhost:50051", grpc::InsecureChannelCredentials()));
+        for (auto& [ip, victim] : snapshot) {
+            std::unique_lock<std::mutex> lock(victim->operation_mutex, std::try_to_lock);
+            if (!lock.owns_lock()) continue;
+            if (!current_ban(ip, *victim)) victim->active.store(false);
+            tick_symmetric(client, ip, *victim);
+            if (!victim->active.load() && victim->state.empty()) {
+                std::lock_guard<std::mutex> registry_lock(symmetric_registry_mutex);
+                auto it = symmetric_victims.find(ip);
+                if (it != symmetric_victims.end() && it->second == victim) symmetric_victims.erase(it);
+            }
+        }
+    });
+    worker.detach();
 }
 
 void gobgp_flowspec_refresh_complete_ipv4_capture(uint32_t client_ip) {
+    std::lock_guard<std::mutex> lock(symmetric_registry_mutex);
+    symmetric_captures.erase(client_ip);
     gobgp_flowspec_lifecycle.finish_refresh_capture(client_ip);
 }

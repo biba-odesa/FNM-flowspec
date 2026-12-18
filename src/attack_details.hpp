@@ -57,6 +57,8 @@ class attack_details_t {
 
     attack_detection_source_t attack_detection_source = attack_detection_source_t::Automatic;
     boost::uuids::uuid attack_uuid{};
+    // Process-local generation for symmetric FlowSpec actions.
+    uint64_t gobgp_flowspec_generation = 0;
     attack_severity_t attack_severity = ATTACK_SEVERITY_MIDDLE;
 
     // Threshold used to trigger this attack

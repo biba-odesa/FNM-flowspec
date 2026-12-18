@@ -125,9 +125,60 @@ bool parse_gobgp_flowspec_action_settings(const configuration_map_t& options,
             return false;
         }
     }
+    const auto read_symmetric = [&](const std::string& suffix, uint32_t& next_hop) {
+        const std::string key = "gobgp_flowspec_symmetric_redirect_" + suffix;
+        const auto enabled = options.find(key);
+        if (enabled == options.end() || enabled->second == "off") {
+            return true;
+        }
+        if (enabled->second != "on") {
+            error = key + " must be on or off";
+            return false;
+        }
+        const auto target = options.find(key + "_ip");
+        in_addr address{};
+        if (target == options.end() || target->second.find('\0') != std::string::npos ||
+            inet_pton(AF_INET, target->second.c_str(), &address) != 1 || address.s_addr == 0) {
+            error = key + " requires a valid nonzero " + key + "_ip";
+            return false;
+        }
+        next_hop = address.s_addr;
+        return true;
+    };
+    if (!read_symmetric("tcp", parsed.symmetric_tcp_ipv4) ||
+        !read_symmetric("udp", parsed.symmetric_udp_ipv4) ||
+        !read_symmetric("default", parsed.symmetric_default_ipv4)) {
+        return false;
+    }
     settings = parsed;
     error.clear();
     return true;
+}
+
+std::optional<flow_spec_rule_t> build_gobgp_flowspec_reverse_rule(
+    const flow_spec_rule_t& forward, const gobgp_flowspec_action_settings_t& settings) {
+    if (forward.get_action().get_type() != bgp_flow_spec_action_types_t::FLOW_SPEC_ACTION_REDIRECT ||
+        !forward.destination_subnet_ipv4_used || forward.source_subnet_ipv4_used ||
+        forward.destination_subnet_ipv4.cidr_prefix_length != 32 || forward.protocols.size() > 1) {
+        return std::nullopt;
+    }
+    uint32_t next_hop = 0;
+    if (forward.protocols.empty()) {
+        next_hop = settings.symmetric_default_ipv4;
+    } else if (forward.protocols.front() == ip_protocol_t::TCP) {
+        next_hop = settings.symmetric_tcp_ipv4;
+    } else if (forward.protocols.front() == ip_protocol_t::UDP) {
+        next_hop = settings.symmetric_udp_ipv4;
+    }
+    if (next_hop == 0) return std::nullopt;
+
+    flow_spec_rule_t reverse;
+    reverse.set_source_subnet_ipv4(forward.destination_subnet_ipv4);
+    reverse.protocols = forward.protocols;
+    reverse.source_ports = forward.destination_ports;
+    reverse.set_action(forward.get_action());
+    reverse.add_ipv4_nexthop(next_hop);
+    return reverse;
 }
 
 flow_spec_rule_t build_gobgp_flowspec_ipv4_rule(uint32_t victim_ipv4,

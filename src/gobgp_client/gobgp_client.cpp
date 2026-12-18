@@ -1,45 +1,5 @@
 #include "gobgp_client.hpp"
 
-#ifdef __GNUC__
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#endif // __GNUC__
-
-//
-// MinGW has quite weird definitions which clash with field names in gRPC bindinds
-// We need to apply some trickery to avoid complilation errors: 
-// https://github.com/pavel-odintsov/fastnetmon/issues/977
-//
-
-#ifdef _WIN32
-
-// Save previous values of these defines
-#pragma push_macro("interface")
-#pragma push_macro("IN")
-#pragma push_macro("OUT")
-
-#undef interface
-#undef IN
-#undef OUT
-
-#endif
-
-
-#include "../gobgp_client/attribute.pb.h"
-
-#ifdef _WIN32
-
-// Restore original values of these defines
-#pragma pop_macro("interface")
-#pragma pop_macro("IN")
-#pragma pop_macro("OUT")
-
-#endif
-
-#ifdef __GNUC__
-#pragma GCC diagnostic pop
-#endif // __GNUC__
-
 #include "../all_logcpp_libraries.hpp"
 
 #include "../bgp_protocol_flow_spec.hpp"
@@ -49,59 +9,20 @@ unsigned int gobgp_client_connection_timeout = 5;
 
 extern log4cpp::Category& logger;
 
-GrpcClient::GrpcClient(std::shared_ptr<grpc::Channel> channel)
-    : stub_v4_(api::GoBgpService::NewStub(channel)), stub_(apipb::GobgpApi::NewStub(channel)) {}
+GrpcClient::GrpcClient(std::shared_ptr<grpc::Channel> channel) : stub_(api::GoBgpService::NewStub(channel)) {}
 
-grpc::Status GrpcClient::add_path(const apipb::AddPathRequest& request, apipb::AddPathResponse& response) {
-    const auto deadline = std::chrono::system_clock::now() + std::chrono::seconds(gobgp_client_connection_timeout);
-    grpc::ClientContext context_v4;
-    context_v4.set_deadline(deadline);
-
-    api::AddPathRequest request_v4;
-    request_v4.set_table_type(api::TABLE_TYPE_GLOBAL);
-    request_v4.set_vrf_id(request.vrf_id());
-    const auto& path = request.path();
-    auto* path_v4 = request_v4.mutable_path();
-    path_v4->set_is_withdraw(path.is_withdraw());
-    path_v4->mutable_family()->set_afi(static_cast<api::Family::Afi>(path.family().afi()));
-    path_v4->mutable_family()->set_safi(static_cast<api::Family::Safi>(path.family().safi()));
-    path_v4->set_nlri_binary(path.nlri_binary());
-    *path_v4->mutable_pattrs_binary() = path.pattrs_binary();
-
-    api::AddPathResponse response_v4;
-    const auto status = stub_v4_->AddPath(&context_v4, request_v4, &response_v4);
-    // A missing RPC is safe to retry on v3; other failures may have applied the request.
-    if (status.error_code() != grpc::StatusCode::UNIMPLEMENTED) {
-        if (status.ok()) {
-            response.set_uuid(response_v4.uuid());
-        }
-        return status;
-    }
+grpc::Status GrpcClient::add_path(const api::AddPathRequest& request, api::AddPathResponse& response) {
     grpc::ClientContext context;
-    context.set_deadline(deadline);
+    context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(gobgp_client_connection_timeout));
     return stub_->AddPath(&context, request, &response);
 }
 
-grpc::Status GrpcClient::delete_path(const apipb::DeletePathRequest& request) {
-    const auto deadline = std::chrono::system_clock::now() + std::chrono::seconds(gobgp_client_connection_timeout);
-    grpc::ClientContext context_v4;
-    context_v4.set_deadline(deadline);
-
-    api::DeletePathRequest request_v4;
-    request_v4.set_table_type(api::TABLE_TYPE_GLOBAL);
-    request_v4.set_vrf_id(request.vrf_id());
-    request_v4.set_uuid(request.uuid());
-    api::DeletePathResponse response_v4;
-    const auto status = stub_v4_->DeletePath(&context_v4, request_v4, &response_v4);
-    if (status.error_code() != grpc::StatusCode::UNIMPLEMENTED) {
-        return status;
-    }
+grpc::Status GrpcClient::delete_path(const api::DeletePathRequest& request) {
     grpc::ClientContext context;
-    context.set_deadline(deadline);
-    google::protobuf::Empty response;
+    context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(gobgp_client_connection_timeout));
+    api::DeletePathResponse response;
     return stub_->DeletePath(&context, request, &response);
 }
-
 
 // Announce unicast or flow spec
 bool GrpcClient::AnnounceCommonPrefix(dynamic_binary_buffer_t binary_nlri,
@@ -111,8 +32,8 @@ bool GrpcClient::AnnounceCommonPrefix(dynamic_binary_buffer_t binary_nlri,
                                       unsigned int safi) {
     // We're not going to free this memory and we delegate it to gRPC
     // but we need to tell about it to PVS
-    //+V773:SUPPRESS, class:Path, namespace:apipb
-    apipb::Path* current_path = new apipb::Path;
+    //+V773:SUPPRESS, class:Path, namespace:api
+    api::Path* current_path = new api::Path;
 
     if (is_withdrawal) {
         current_path->set_is_withdraw(true);
@@ -120,22 +41,22 @@ bool GrpcClient::AnnounceCommonPrefix(dynamic_binary_buffer_t binary_nlri,
 
     // We're not going to free this memory and we delegate it to gRPC
     // but we need to tell about it to PVS
-    //+V773:SUPPRESS, class:Family, namespace:apipb
-    auto route_family = new apipb::Family;
+    //+V773:SUPPRESS, class:Family, namespace:api
+    auto route_family = new api::Family;
 
     if (afi == AFI_IP) {
-        route_family->set_afi(apipb::Family::AFI_IP);
+        route_family->set_afi(api::Family::AFI_IP);
     } else if (afi == AFI_IP6) {
-        route_family->set_afi(apipb::Family::AFI_IP6);
+        route_family->set_afi(api::Family::AFI_IP6);
     } else {
         logger << log4cpp::Priority::ERROR << "Unknown AFI";
         return false;
     }
 
     if (safi == SAFI_UNICAST) {
-        route_family->set_safi(apipb::Family::SAFI_UNICAST);
+        route_family->set_safi(api::Family::SAFI_UNICAST);
     } else if (safi == SAFI_FLOW_SPEC_UNICAST) {
-        route_family->set_safi(apipb::Family::SAFI_FLOW_SPEC_UNICAST);
+        route_family->set_safi(api::Family::SAFI_FLOW_SPEC_UNICAST);
     } else {
         logger << log4cpp::Priority::ERROR << "Unknown SAFI";
         return false;
@@ -148,11 +69,11 @@ bool GrpcClient::AnnounceCommonPrefix(dynamic_binary_buffer_t binary_nlri,
         current_path->add_pattrs_binary(bgp_attribute.get_pointer(), bgp_attribute.get_used_size());
     }
 
-    apipb::AddPathRequest request;
-    request.set_table_type(apipb::TableType::GLOBAL);
+    api::AddPathRequest request;
+    request.set_table_type(api::TABLE_TYPE_GLOBAL);
     request.set_allocated_path(current_path);
 
-    apipb::AddPathResponse response;
+    api::AddPathResponse response;
 
     // Don't be confused by name, it also can withdraw announces
     auto status = add_path(request, response);
@@ -169,6 +90,7 @@ bool GrpcClient::AnnounceCommonPrefix(dynamic_binary_buffer_t binary_nlri,
 
 bool GrpcClient::AnnounceFlowSpecIPv4(const flow_spec_rule_t& flow_spec_rule, std::string& add_path_uuid) {
     add_path_uuid.clear();
+    last_error.clear();
 
     dynamic_binary_buffer_t binary_nlri;
     if (!encode_bgp_flow_spec_elements_into_bgp_mp_attribute(flow_spec_rule, binary_nlri, false)) {
@@ -195,11 +117,11 @@ bool GrpcClient::AnnounceFlowSpecIPv4(const flow_spec_rule_t& flow_spec_rule, st
         }
     }
 
-    apipb::Path* current_path = new apipb::Path;
-    auto route_family = new apipb::Family;
+    api::Path* current_path = new api::Path;
+    auto route_family = new api::Family;
 
-    route_family->set_afi(apipb::Family::AFI_IP);
-    route_family->set_safi(apipb::Family::SAFI_FLOW_SPEC_UNICAST);
+    route_family->set_afi(api::Family::AFI_IP);
+    route_family->set_safi(api::Family::SAFI_FLOW_SPEC_UNICAST);
 
     current_path->set_allocated_family(route_family);
     current_path->set_nlri_binary(binary_nlri.get_pointer(), binary_nlri.get_used_size());
@@ -208,14 +130,15 @@ bool GrpcClient::AnnounceFlowSpecIPv4(const flow_spec_rule_t& flow_spec_rule, st
         current_path->add_pattrs_binary(bgp_attribute.get_pointer(), bgp_attribute.get_used_size());
     }
 
-    apipb::AddPathRequest request;
-    request.set_table_type(apipb::TableType::GLOBAL);
+    api::AddPathRequest request;
+    request.set_table_type(api::TABLE_TYPE_GLOBAL);
     request.set_vrf_id("");
     request.set_allocated_path(current_path);
 
-    apipb::AddPathResponse response;
+    api::AddPathResponse response;
     auto status = add_path(request, response);
 
+    last_error = status.error_message();
     if (!status.ok()) {
         logger << log4cpp::Priority::ERROR << "AddPath request to BGP daemon failed with code: " << status.error_code()
                << " message " << status.error_message();
@@ -227,18 +150,20 @@ bool GrpcClient::AnnounceFlowSpecIPv4(const flow_spec_rule_t& flow_spec_rule, st
 }
 
 bool GrpcClient::WithdrawFlowSpecIPv4(const std::string& add_path_uuid) {
+    last_error.clear();
     if (add_path_uuid.empty()) {
         logger << log4cpp::Priority::ERROR << "Cannot withdraw IPv4 FlowSpec path with an empty AddPath UUID";
         return false;
     }
 
-    apipb::DeletePathRequest request;
-    request.set_table_type(apipb::TableType::GLOBAL);
+    api::DeletePathRequest request;
+    request.set_table_type(api::TABLE_TYPE_GLOBAL);
     request.set_vrf_id("");
     request.set_uuid(add_path_uuid);
 
     auto status = delete_path(request);
 
+    last_error = status.error_message();
     if (!status.ok()) {
         logger << log4cpp::Priority::ERROR << "DeletePath request to BGP daemon failed with code: " << status.error_code()
                << " message " << status.error_message();
@@ -246,6 +171,41 @@ bool GrpcClient::WithdrawFlowSpecIPv4(const std::string& add_path_uuid) {
     }
 
     return true;
+}
+
+std::optional<bool> GrpcClient::HasFlowSpecIPv4(const flow_spec_rule_t& rule) {
+    dynamic_binary_buffer_t nlri;
+    if (!encode_bgp_flow_spec_elements_into_bgp_mp_attribute(rule, nlri, false)) return std::nullopt;
+    const std::string expected(reinterpret_cast<const char*>(nlri.get_pointer()), nlri.get_used_size());
+    api::ListPathRequest request;
+    request.set_table_type(api::TABLE_TYPE_GLOBAL);
+    request.mutable_family()->set_afi(api::Family::AFI_IP);
+    request.mutable_family()->set_safi(api::Family::SAFI_FLOW_SPEC_UNICAST);
+    request.set_enable_only_binary(true);
+    request.set_enable_nlri_binary(true);
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(gobgp_client_connection_timeout));
+    auto reader = stub_->ListPath(&context, request);
+    api::ListPathResponse response;
+    bool present = false;
+    bool complete = true;
+    while (reader->Read(&response)) {
+        for (const auto& path : response.destination().paths()) {
+            auto binary = path.nlri_binary();
+            if (binary.empty()) complete = false;
+            // GoBGP and other writers can encode an equality port using a single octet.
+            if (binary.size() == 13 && binary[0] == 12 && (binary[1] == 1 || binary[1] == 2) &&
+                binary[2] == 32 && binary[7] == 3 && static_cast<uint8_t>(binary[8]) == 0x81 &&
+                (binary[10] == 5 || binary[10] == 6) && static_cast<uint8_t>(binary[11]) == 0x81) {
+                binary[0] = 13;
+                binary[11] = static_cast<char>(0x91);
+                binary.insert(12, 1, '\0');
+            }
+            present |= binary == expected;
+        }
+    }
+    if (!reader->Finish().ok() || !complete) return std::nullopt;
+    return present;
 }
 
 bool GrpcClient::AnnounceUnicastPrefixLowLevelIPv4(const IPv4UnicastAnnounce& unicast_ipv4_announce, bool is_withdrawal) {

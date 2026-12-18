@@ -620,6 +620,7 @@ find_package(Threads)
 add_library(exabgp_action STATIC actions/exabgp_action.cpp)
 add_library(gobgp_flowspec_rule_builder STATIC actions/gobgp_flowspec_rule_builder.cpp)
 add_library(gobgp_flowspec_lifecycle STATIC actions/gobgp_flowspec_lifecycle.cpp)
+add_library(gobgp_flowspec_symmetric STATIC actions/gobgp_flowspec_symmetric.cpp)
 add_library(gobgp_log_formatter STATIC actions/gobgp_log_formatter.cpp)
 add_library(gobgp_flowspec_port_classifier STATIC actions/gobgp_flowspec_port_classifier.cpp)
 add_library(gobgp_flowspec_protocol_admission STATIC actions/gobgp_flowspec_protocol_admission.cpp)
@@ -644,6 +645,7 @@ if (ENABLE_GOBGP_SUPPORT)
     add_library(gobgp_action STATIC actions/gobgp_action.cpp)
     target_link_libraries(gobgp_action gobgp_flowspec_rule_builder)
     target_link_libraries(gobgp_action gobgp_flowspec_lifecycle)
+    target_link_libraries(gobgp_action gobgp_flowspec_symmetric)
     target_link_libraries(gobgp_action gobgp_log_formatter)
     target_link_libraries(gobgp_action gobgp_flowspec_notification_formatter)
 
@@ -755,14 +757,6 @@ if (ENABLE_GOBGP_SUPPORT)
 
     message(STATUS "Building protobuf and gRPC mappings for C++")
 
-    execute_process(COMMAND ${Protobuf_PROTOC_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/gobgp_client --grpc_out=${PROJECT_SOURCE_DIR}/gobgp_client --plugin=protoc-gen-grpc=${GRPC_CPP_PLUGIN} ${PROJECT_SOURCE_DIR}/gobgp_client/gobgp.proto ERROR_VARIABLE PROTOC_STDERR RESULT_VARIABLE PROTOC_RETURN_CODE OUTPUT_STRIP_TRAILING_WHITESPACE)
-
-    message(STATUS "Protoc return code for gobgp.proto gRPC: ${PROTOC_RETURN_CODE} std err: ${PROTOC_STDERR}")
-
-    execute_process(COMMAND ${Protobuf_PROTOC_EXECUTABLE} -I  ${PROJECT_SOURCE_DIR}/gobgp_client --cpp_out=${PROJECT_SOURCE_DIR}/gobgp_client ${PROJECT_SOURCE_DIR}/gobgp_client/gobgp.proto ${PROJECT_SOURCE_DIR}/gobgp_client/attribute.proto  ERROR_VARIABLE PROTOC_STDERR RESULT_VARIABLE PROTOC_RETURN_CODE OUTPUT_STRIP_TRAILING_WHITESPACE)
-
-    message(STATUS "Protoc return code for gobgp.proto and attribute.proto Protobuf: ${PROTOC_RETURN_CODE} std err: ${PROTOC_STDERR}")
-
     set(GOBGP_V4_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/gobgp_v4")
     file(MAKE_DIRECTORY "${GOBGP_V4_GENERATED_DIR}")
     include_directories("${GOBGP_V4_GENERATED_DIR}")
@@ -787,8 +781,8 @@ if (ENABLE_GOBGP_SUPPORT)
     target_link_libraries(protobuf_traffic_format traffic_data_library)
 
     # Build gRPC and protocol buffers libraries and link they to gobgp_action
-    add_library(gobgp_api_client_pb_cc STATIC gobgp_client/gobgp.pb.cc "${GOBGP_V4_GENERATED_DIR}/gobgp_v4.pb.cc")
-    add_library(gobgp_api_client_grpc_pb_cc STATIC gobgp_client/gobgp.grpc.pb.cc "${GOBGP_V4_GENERATED_DIR}/gobgp_v4.grpc.pb.cc")
+    add_library(gobgp_api_client_pb_cc STATIC "${GOBGP_V4_GENERATED_DIR}/gobgp_v4.pb.cc")
+    add_library(gobgp_api_client_grpc_pb_cc STATIC "${GOBGP_V4_GENERATED_DIR}/gobgp_v4.grpc.pb.cc")
 
     # It does not work without on Windows but works fine on *nix
     if (${CMAKE_SYSTEM_NAME} STREQUAL "Windows")
@@ -797,13 +791,6 @@ if (ENABLE_GOBGP_SUPPORT)
 
     target_link_libraries(gobgp_action gobgp_api_client_pb_cc)
     target_link_libraries(gobgp_action gobgp_api_client_grpc_pb_cc)
-
-    # Add attributes
-    add_library(attribute_pb_cc STATIC gobgp_client/attribute.pb.cc)
-
-    target_link_libraries(attribute_pb_cc protobuf::libprotobuf)
-
-    target_link_libraries(gobgp_action attribute_pb_cc)
 
     # FastNetMon API
     add_definitions(-DFASTNETMON_API)    
@@ -1144,6 +1131,7 @@ if (BUILD_TESTS)
     target_link_libraries(fastnetmon_tests bgp_protocol_flow_spec)
     target_link_libraries(fastnetmon_tests gobgp_flowspec_rule_builder)
     target_link_libraries(fastnetmon_tests gobgp_flowspec_lifecycle)
+    target_link_libraries(fastnetmon_tests gobgp_flowspec_symmetric)
     target_link_libraries(fastnetmon_tests gobgp_log_formatter)
     target_link_libraries(fastnetmon_tests gobgp_flowspec_port_classifier)
     target_link_libraries(fastnetmon_tests gobgp_flowspec_protocol_admission)
@@ -1174,6 +1162,17 @@ if (BUILD_TESTS)
     # Compiled Google Library
     include_directories(${GOOGLE_TEST_INCLUDE_DIRS})
     target_link_libraries(fastnetmon_tests ${GTEST_LIBRARY_PATH} ${GTEST_MAIN_LIBRARY_PATH})
+
+    if (ENABLE_GOBGP_SUPPORT)
+        add_executable(gobgp_flowspec_integration EXCLUDE_FROM_ALL tests/gobgp_flowspec_integration.cpp)
+        target_link_libraries(gobgp_flowspec_integration gobgp_client gobgp_api_client_grpc_pb_cc
+            gobgp_api_client_pb_cc protobuf::libprotobuf gobgp_flowspec_rule_builder gobgp_flowspec_symmetric
+            gobgp_flowspec_lifecycle gobgp_log_formatter bgp_protocol_flow_spec bgp_protocol fast_library
+            ${Boost_LIBRARIES} ${LOG4CPP_LIBRARY_PATH} ${CMAKE_THREAD_LIBS_INIT})
+        if (LINK_WITH_ABSL)
+            target_link_libraries(gobgp_flowspec_integration absl::base absl::synchronization)
+        endif()
+    endif()
 
     add_executable(traffic_structures_tests tests/traffic_structures_performance_tests.cpp)
     target_link_libraries(traffic_structures_tests ${Boost_LIBRARIES} ${CMAKE_THREAD_LIBS_INIT} ${LOG4CPP_LIBRARY_PATH} fast_library)

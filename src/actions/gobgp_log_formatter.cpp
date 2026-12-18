@@ -54,12 +54,15 @@ std::string format_gobgp_uuid_as_hex(const std::string& add_path_uuid) {
 std::string format_gobgp_flowspec_rule(const flow_spec_rule_t& flow_spec_rule) {
     std::stringstream buffer;
 
-    buffer << "dst=";
-    if (flow_spec_rule.destination_subnet_ipv4_used) {
+    if (!flow_spec_rule.destination_subnet_ipv4_used && flow_spec_rule.source_subnet_ipv4_used) {
+        buffer << "src=" << convert_ip_as_uint_to_string(flow_spec_rule.source_subnet_ipv4.subnet_address)
+               << "/" << flow_spec_rule.source_subnet_ipv4.cidr_prefix_length << " direction=reverse";
+    } else if (flow_spec_rule.destination_subnet_ipv4_used) {
+        buffer << "dst=";
         buffer << convert_ip_as_uint_to_string(flow_spec_rule.destination_subnet_ipv4.subnet_address) << "/"
                << flow_spec_rule.destination_subnet_ipv4.cidr_prefix_length;
     } else {
-        buffer << "<missing>";
+        buffer << "dst=<missing>";
     }
 
     buffer << " protocol=";
@@ -73,6 +76,11 @@ std::string format_gobgp_flowspec_rule(const flow_spec_rule_t& flow_spec_rule) {
 
     if (!flow_spec_rule.destination_ports.empty()) {
         buffer << " dst_port=" << format_value_list<uint16_t>(flow_spec_rule.destination_ports, [](uint16_t port) {
+            return std::to_string(port);
+        });
+    }
+    if (!flow_spec_rule.source_ports.empty()) {
+        buffer << " src_port=" << format_value_list<uint16_t>(flow_spec_rule.source_ports, [](uint16_t port) {
             return std::to_string(port);
         });
     }

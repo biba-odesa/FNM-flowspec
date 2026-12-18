@@ -3,6 +3,7 @@
 
 #include "bgp_protocol_flow_spec.hpp"
 #include "actions/gobgp_flowspec_lifecycle.hpp"
+#include "actions/gobgp_flowspec_symmetric.hpp"
 #include "actions/gobgp_flowspec_port_classifier.hpp"
 #include "actions/gobgp_flowspec_notification_formatter.hpp"
 #include "actions/gobgp_flowspec_protocol_admission.hpp"
@@ -1752,4 +1753,283 @@ TEST(serialize_attack_description, blank_attack) {
                       "mbps\nIncoming udp pps: 0 packets per second\nOutgoing udp pps: 0 packets per "
                       "second\nIncoming icmp traffic: 0 mbps\nOutgoing icmp traffic: 0 mbps\nIncoming icmp pps: 0 "
                       "packets per second\nOutgoing icmp pps: 0 packets per second\n");
+}
+
+namespace {
+using symmetric_action_t = bgp_flow_spec_action_types_t;
+struct symmetric_test_t {
+    uint32_t victim = inet_addr("192.0.2.10");
+    gobgp_flowspec_action_settings_t settings;
+    gobgp_flowspec_symmetric_t state;
+    bool active = true;
+    bool fail_forward = false;
+    bool fail_reverse = false;
+    bool fail_discard = false;
+    bool fail_delete = false;
+    bool lose_response = false;
+    bool cancel_on_add = false;
+    unsigned next_uuid = 0;
+    std::map<std::string, flow_spec_rule_t> installed;
+    std::vector<std::string> operations;
+    std::chrono::steady_clock::time_point now{};
+
+    symmetric_test_t() {
+        settings.fallback = symmetric_action_t::FLOW_SPEC_ACTION_REDIRECT;
+        settings.redirect_ipv4 = inet_addr("192.0.2.20");
+        settings.symmetric_tcp_ipv4 = settings.symmetric_udp_ipv4 = settings.symmetric_default_ipv4 = inet_addr("192.0.2.21");
+    }
+    gobgp_flowspec_announce_request_t rule(ip_protocol_t protocol, std::optional<uint16_t> port = {}) {
+        auto forward = build_gobgp_flowspec_ipv4_rule(victim, make_gobgp_flowspec_port_attack(static_cast<unsigned>(protocol)), settings, port);
+        return {make_gobgp_flowspec_lifecycle_key(forward), forward};
+    }
+    bool add(const gobgp_flowspec_announce_request_t& request, bool escalation = false) {
+        return state.add_rule(request.rule_key, request.flow_spec_rule,
+                              build_gobgp_flowspec_reverse_rule(request.flow_spec_rule, settings), escalation);
+    }
+    void tick() {
+        gobgp_flowspec_symmetric_t::transport_t rpc{
+            [&](const flow_spec_rule_t& rule) -> std::optional<bool> {
+                const auto key = make_gobgp_flowspec_lifecycle_key(rule);
+                for (const auto& [uuid, path] : installed) {
+                    const auto other = make_gobgp_flowspec_lifecycle_key(path);
+                    if (!(key < other) && !(other < key)) return true;
+                }
+                return false;
+            },
+            [&](const flow_spec_rule_t& rule, std::string& uuid) {
+                const bool reverse = rule.source_subnet_ipv4_used;
+                const bool discard = rule.get_action().get_type() == symmetric_action_t::FLOW_SPEC_ACTION_DISCARD;
+                operations.push_back(discard ? "add discard" : reverse ? "add reverse" : "add forward");
+                if ((discard && fail_discard) || (!discard && (reverse ? fail_reverse : fail_forward))) return false;
+                uuid = std::to_string(++next_uuid);
+                installed.emplace(uuid, rule);
+                if (cancel_on_add) active = false;
+                if (lose_response) { uuid.clear(); return false; }
+                return true;
+            },
+            [&](const std::string& uuid) {
+                operations.push_back("delete " + uuid);
+                return !fail_delete && installed.erase(uuid) != 0;
+            },
+            [] { return "test failure"; }
+        };
+        state.tick(rpc, [&] { return active; }, [](const auto&, const auto&, const auto&) {}, now);
+        now += std::chrono::seconds(31);
+    }
+};
+}
+
+TEST(gobgp_flowspec_symmetric, reverse_matches_and_wire) {
+    symmetric_test_t t;
+    for (const auto protocol : {ip_protocol_t::TCP, ip_protocol_t::UDP}) {
+        for (const auto port : {std::optional<uint16_t>(80), std::optional<uint16_t>()}) {
+            auto request = t.rule(protocol, port);
+            auto reverse = build_gobgp_flowspec_reverse_rule(request.flow_spec_rule, t.settings);
+            ASSERT_TRUE(reverse);
+            EXPECT_TRUE(reverse->source_subnet_ipv4_used);
+            EXPECT_FALSE(reverse->destination_subnet_ipv4_used);
+            EXPECT_TRUE(reverse->destination_ports.empty());
+            EXPECT_EQ(reverse->source_ports.size(), port ? 1U : 0U);
+            EXPECT_TRUE(make_gobgp_flowspec_lifecycle_key(*reverse).reverse);
+            dynamic_binary_buffer_t nlri;
+            ASSERT_TRUE(encode_bgp_flow_spec_elements_into_bgp_mp_attribute(*reverse, nlri, false));
+            std::string expected("\x09\x02\x20\xc0\x00\x02\x0a\x03\x81", 9);
+            expected += static_cast<char>(protocol);
+            if (port) { expected[0] = 13; expected.append("\x06\x91\x00\x50", 4); }
+            EXPECT_EQ(std::string(reinterpret_cast<const char*>(nlri.get_pointer()), nlri.get_used_size()), expected);
+            const auto attrs = build_attributes_for_gobgp_flowspec_announce(*reverse);
+            ASSERT_EQ(attrs.size(), 3U);
+            EXPECT_EQ(std::string(reinterpret_cast<const char*>(attrs[2].get_pointer()), attrs[2].get_used_size()),
+                      std::string("\xc0\x10\x08\x01\x0c\xc0\x00\x02\x15\x00\x00", 11));
+        }
+    }
+    auto any = t.rule(static_cast<ip_protocol_t>(0));
+    auto reverse = build_gobgp_flowspec_reverse_rule(any.flow_spec_rule, t.settings);
+    ASSERT_TRUE(reverse);
+    EXPECT_TRUE(reverse->protocols.empty());
+    EXPECT_TRUE(reverse->source_ports.empty());
+    EXPECT_FALSE(build_gobgp_flowspec_reverse_rule(t.rule(ip_protocol_t::ICMP).flow_spec_rule, t.settings));
+    t.settings.symmetric_tcp_ipv4 = 0;
+    EXPECT_FALSE(build_gobgp_flowspec_reverse_rule(t.rule(ip_protocol_t::TCP).flow_spec_rule, t.settings));
+    t.settings.symmetric_tcp_ipv4 = inet_addr("192.0.2.21");
+    for (auto action : {symmetric_action_t::FLOW_SPEC_ACTION_DISCARD, symmetric_action_t::FLOW_SPEC_ACTION_REDIRECT_VRF}) {
+        t.settings.tcp = action;
+        EXPECT_FALSE(build_gobgp_flowspec_reverse_rule(t.rule(ip_protocol_t::TCP).flow_spec_rule, t.settings));
+    }
+}
+
+TEST(gobgp_flowspec_symmetric, pair_order_refresh_and_escalation) {
+    symmetric_test_t t;
+    auto a = t.rule(ip_protocol_t::TCP, 80);
+    auto b = t.rule(ip_protocol_t::TCP, 443);
+    auto all = t.rule(ip_protocol_t::TCP);
+    ASSERT_TRUE(t.add(a));
+    t.tick();
+    EXPECT_EQ(t.operations, (std::vector<std::string>{"add reverse", "add forward"}));
+    EXPECT_FALSE(t.add(a));
+    auto plan = t.state.plan_refresh(all, {a, b}, 4);
+    ASSERT_EQ(plan.announce_requests.size(), 1U);
+    ASSERT_TRUE(t.add(b));
+    t.tick();
+    EXPECT_EQ(t.installed.size(), 4U);
+    auto extra = t.rule(ip_protocol_t::TCP, 123);
+    plan = t.state.plan_refresh(all, {extra}, 2);
+    ASSERT_EQ(plan.action, gobgp_flowspec_refresh_protocol_action_t::escalate_protocol_only);
+    ASSERT_TRUE(t.add(all, true));
+    t.tick();
+    EXPECT_EQ(t.operations[4], "add reverse");
+    EXPECT_EQ(t.operations[5], "add forward");
+    t.tick();
+    EXPECT_EQ(t.installed.size(), 2U);
+    t.active = false;
+    t.tick();
+    EXPECT_TRUE(t.installed.empty());
+    EXPECT_TRUE(t.state.empty());
+    EXPECT_FALSE(t.add(a));
+}
+
+TEST(gobgp_flowspec_symmetric, reverse_failure_sticky_discard_and_retry) {
+    symmetric_test_t t;
+    auto a = t.rule(ip_protocol_t::UDP, 53);
+    t.fail_reverse = true;
+    t.fail_discard = true;
+    ASSERT_TRUE(t.add(a));
+    t.tick();
+    EXPECT_TRUE(t.state.is_fallback(a.rule_key));
+    EXPECT_TRUE(t.installed.empty());
+    const auto attempts = t.operations.size();
+    t.now -= std::chrono::seconds(30);
+    t.tick();
+    EXPECT_EQ(t.operations.size(), attempts);
+    t.fail_reverse = t.fail_discard = false;
+    t.tick();
+    ASSERT_EQ(t.installed.size(), 1U);
+    EXPECT_EQ(t.installed.begin()->second.get_action().get_type(), symmetric_action_t::FLOW_SPEC_ACTION_DISCARD);
+    ASSERT_TRUE(t.add(t.rule(ip_protocol_t::UDP, 123)));
+    ASSERT_TRUE(t.add(t.rule(ip_protocol_t::TCP, 443)));
+    t.tick();
+    EXPECT_EQ(t.installed.size(), 4U);
+    t.active = false;
+    t.tick();
+    EXPECT_TRUE(t.installed.empty());
+}
+
+TEST(gobgp_flowspec_symmetric, forward_failure_keeps_reverse_until_discard_and_retries_delete) {
+    symmetric_test_t t;
+    auto a = t.rule(ip_protocol_t::TCP, 443);
+    t.fail_forward = t.fail_discard = true;
+    ASSERT_TRUE(t.add(a));
+    t.tick();
+    ASSERT_EQ(t.installed.size(), 1U);
+    EXPECT_TRUE(t.installed.begin()->second.source_subnet_ipv4_used);
+    t.fail_discard = false;
+    t.fail_delete = true;
+    t.tick();
+    ASSERT_EQ(t.installed.size(), 2U);
+    EXPECT_FALSE(t.state.rules().begin()->second.reverse->uuid.empty());
+    t.fail_delete = false;
+    t.tick();
+    ASSERT_EQ(t.installed.size(), 1U);
+    EXPECT_EQ(t.installed.begin()->second.get_action().get_type(), symmetric_action_t::FLOW_SPEC_ACTION_DISCARD);
+    t.active = false;
+    t.fail_delete = true;
+    t.tick();
+    EXPECT_FALSE(t.state.empty());
+    t.fail_delete = false;
+    t.tick();
+    EXPECT_TRUE(t.state.empty());
+    EXPECT_TRUE(t.installed.empty());
+}
+
+TEST(gobgp_flowspec_symmetric, lost_uuid_never_adopted_or_deleted) {
+    symmetric_test_t t;
+    t.lose_response = true;
+    ASSERT_TRUE(t.add(t.rule(ip_protocol_t::TCP, 443)));
+    t.tick();
+    ASSERT_FALSE(t.installed.empty());
+    t.active = false;
+    t.tick();
+    EXPECT_FALSE(t.state.empty());
+    EXPECT_FALSE(t.installed.empty());
+    for (const auto& op : t.operations) EXPECT_NE(op.substr(0, 6), "delete");
+    // External reconciliation removes the uncertain NLRI.
+    t.installed.clear();
+    t.tick();
+    EXPECT_TRUE(t.state.empty());
+}
+
+TEST(gobgp_flowspec_symmetric, unban_while_add_in_flight) {
+    symmetric_test_t t;
+    t.cancel_on_add = true;
+    ASSERT_TRUE(t.add(t.rule(ip_protocol_t::TCP, 443)));
+    t.tick();
+    EXPECT_EQ(t.operations, (std::vector<std::string>{"add reverse"}));
+    t.tick();
+    EXPECT_TRUE(t.installed.empty());
+    EXPECT_TRUE(t.state.empty());
+    EXPECT_FALSE(t.add(t.rule(ip_protocol_t::UDP, 53)));
+}
+
+TEST(gobgp_flowspec_symmetric, settings_validation) {
+    gobgp_flowspec_action_settings_t settings;
+    std::string error;
+    configuration_map_t options;
+    EXPECT_TRUE(parse_gobgp_flowspec_action_settings(options, true, settings, error));
+    EXPECT_EQ(settings.symmetric_tcp_ipv4, 0U);
+    options["gobgp_flowspec_symmetric_redirect_tcp"] = "on";
+    EXPECT_FALSE(parse_gobgp_flowspec_action_settings(options, true, settings, error));
+    options["gobgp_flowspec_symmetric_redirect_tcp_ip"] = "192.0.2.21";
+    EXPECT_TRUE(parse_gobgp_flowspec_action_settings(options, true, settings, error));
+    EXPECT_EQ(settings.symmetric_tcp_ipv4, inet_addr("192.0.2.21"));
+    EXPECT_EQ(settings.fallback, symmetric_action_t::FLOW_SPEC_ACTION_DISCARD);
+}
+
+
+TEST(gobgp_flowspec_symmetric, failed_escalation_keeps_narrower_pairs_until_covering_discard) {
+    symmetric_test_t t;
+    auto narrow = t.rule(ip_protocol_t::TCP, 443);
+    ASSERT_TRUE(t.add(narrow));
+    t.tick();
+    ASSERT_EQ(t.installed.size(), 2U);
+    t.fail_forward = t.fail_discard = true;
+    ASSERT_TRUE(t.add(t.rule(ip_protocol_t::TCP), true));
+    t.tick();
+    ASSERT_EQ(t.installed.size(), 3U);
+    EXPECT_TRUE(t.state.is_fallback(narrow.rule_key));
+    EXPECT_TRUE(t.state.rules().at(narrow.rule_key).wanted);
+    t.tick();
+    EXPECT_EQ(t.installed.size(), 3U);
+    t.fail_discard = false;
+    t.tick();
+    t.tick();
+    ASSERT_EQ(t.installed.size(), 1U);
+    EXPECT_EQ(t.installed.begin()->second.get_action().get_type(), symmetric_action_t::FLOW_SPEC_ACTION_DISCARD);
+    EXPECT_TRUE(t.installed.begin()->second.destination_ports.empty());
+}
+
+TEST(gobgp_flowspec_symmetric, unban_before_retry_never_reannounces) {
+    symmetric_test_t t;
+    t.fail_reverse = t.fail_discard = true;
+    ASSERT_TRUE(t.add(t.rule(ip_protocol_t::TCP, 443)));
+    t.tick();
+    const auto attempts = t.operations.size();
+    t.active = false;
+    t.fail_reverse = t.fail_discard = false;
+    t.tick();
+    EXPECT_EQ(t.operations.size(), attempts);
+    EXPECT_TRUE(t.state.empty());
+}
+
+TEST(gobgp_flowspec_symmetric, foreign_nlri_blocks_add_and_is_never_deleted) {
+    symmetric_test_t t;
+    auto request = t.rule(ip_protocol_t::TCP, 443);
+    t.installed.emplace("foreign", request.flow_spec_rule);
+    ASSERT_TRUE(t.add(request));
+    t.tick();
+    EXPECT_TRUE(t.state.is_fallback(request.rule_key));
+    EXPECT_TRUE(t.installed.count("foreign"));
+    t.active = false;
+    t.tick();
+    EXPECT_EQ(t.installed.size(), 1U);
+    EXPECT_TRUE(t.installed.count("foreign"));
 }

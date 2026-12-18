@@ -1,11 +1,9 @@
 # Manual IPv4 FlowSpec management
 
 This standalone client talks to GoBGP over gRPC on `127.0.0.1:50051`. It
-uses the v4 API first and retries through v3 only when the v4 RPC returns
-`UNIMPLEMENTED`. It works independently of the FastNetMon daemon.
-
-The utility supports IPv4 **redirect-to-IP**. Discard and redirect-vrf are
-available in FastNetMon itself and have no command-line syntax in this tool.
+uses the GoBGP v4 gRPC API (4.12.0 or compatible 4.x). It works
+independently of the FastNetMon daemon and supports redirect-to-IP,
+discard and Route Target redirect.
 
 ## Build
 
@@ -40,9 +38,23 @@ redirect next hop.
 
 A bare IPv4 destination is treated as a /32. The selector can be `icmp`,
 `tcp=PORT`, `udp=PORT`, `tcp=any`, or `udp=any`. A numeric port is the
-destination port. ICMP and `=any` omit the FlowSpec port component. For
+destination port. Use `src=PREFIX` for a source prefix and `tcp=src:PORT`
+or `udp=src:PORT` for a source port. ICMP and `=any` omit the FlowSpec port component. For
 example, `./flowspec-test announce 192.0.2.10/32 icmp 192.0.2.20` redirects
 all IPv4 ICMP to that destination.
+
+Examples for a forward and reverse pair, discard, and VRF redirect:
+
+```sh
+./flowspec-test announce 192.0.2.10/32 tcp=80 192.0.2.20
+./flowspec-test announce src=192.0.2.10/32 tcp=src:80 192.0.2.21
+./flowspec-test withdraw 192.0.2.10/32 tcp=80 192.0.2.20
+./flowspec-test withdraw src=192.0.2.10/32 tcp=src:80 192.0.2.21
+./flowspec-test announce 192.0.2.10/32 udp=53 discard
+./flowspec-test withdraw 192.0.2.10/32 udp=53 discard
+./flowspec-test announce 192.0.2.10/32 udp=53 rt=65666:666
+./flowspec-test withdraw 192.0.2.10/32 udp=53 rt=65666:666
+```
 
 The original no-argument `announce` and `withdraw` commands operate on the
 fixed TCP/UDP test pair for `195.138.67.231/32` with redirect to
@@ -51,7 +63,7 @@ fixed TCP/UDP test pair for `195.138.67.231/32` with redirect to
 The tool stores UUIDs next to the executable. Use the same rule arguments
 for announce and withdraw. Withdraw sends only the saved UUID to GoBGP.
 `status` without arguments lists all locally tracked rules and checks
-whether matching NLRI and redirect attributes are present in the RIB.
+whether matching NLRI and action attributes are present in the RIB.
 An RIB match alone does not prove ownership or installation on a router.
 After a GoBGP restart, a saved UUID can refer to a path that no longer
 exists. Failed deletes retain the UUID for manual review.

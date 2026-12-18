@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <optional>
 
 #include <grpc/grpc.h>
 #include <grpc++/channel.h>
@@ -29,7 +30,6 @@
 #endif
 
 
-#include "../gobgp_client/gobgp.grpc.pb.h"
 #include <gobgp_v4.grpc.pb.h>
 
 #ifdef _WIN32
@@ -53,6 +53,9 @@ class GrpcClient {
 
     bool AnnounceFlowSpecIPv4(const flow_spec_rule_t& flow_spec_rule, std::string& add_path_uuid);
     bool WithdrawFlowSpecIPv4(const std::string& add_path_uuid);
+    const std::string& LastError() const { return last_error; }
+    // A failed read is distinct from a confirmed absent NLRI.
+    std::optional<bool> HasFlowSpecIPv4(const flow_spec_rule_t& rule);
 
     // Announce unicast or flow spec
     bool AnnounceCommonPrefix(dynamic_binary_buffer_t binary_nlri,
@@ -64,8 +67,8 @@ class GrpcClient {
     bool AnnounceUnicastPrefixLowLevelIPv6(const IPv6UnicastAnnounce& unicast_ipv6_announce, bool is_withdrawal);
 
     private:
-    grpc::Status add_path(const apipb::AddPathRequest& request, apipb::AddPathResponse& response);
-    grpc::Status delete_path(const apipb::DeletePathRequest& request);
-    std::unique_ptr<api::GoBgpService::Stub> stub_v4_;
-    std::unique_ptr<apipb::GobgpApi::Stub> stub_;
+    grpc::Status add_path(const api::AddPathRequest& request, api::AddPathResponse& response);
+    grpc::Status delete_path(const api::DeletePathRequest& request);
+    std::unique_ptr<api::GoBgpService::Stub> stub_;
+    std::string last_error;
 };

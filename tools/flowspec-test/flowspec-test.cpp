@@ -1,4 +1,3 @@
-#include "gobgp.grpc.pb.h"
 #include "gobgp_v4.grpc.pb.h"
 
 #include <grpcpp/grpcpp.h>
@@ -48,13 +47,21 @@ void set_family(Family* family) {
 }
 
 Rule manual_rule(std::string destination, const std::string& match, const std::string& next_hop) {
-    if (destination.size() >= 3 && destination.substr(destination.size() - 3) == "/32") {
-        destination.resize(destination.size() - 3);
+    const bool source_prefix = destination.rfind("src=", 0) == 0;
+    if (source_prefix) destination.erase(0, 4);
+    unsigned prefix_length = 32;
+    if (const auto slash = destination.find('/'); slash != std::string::npos) {
+        const auto end = destination.data() + destination.size();
+        const auto parsed = std::from_chars(destination.data() + slash + 1, end, prefix_length);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || prefix_length > 32 ||
+            (!source_prefix && prefix_length != 32)) {
+            throw std::runtime_error("Expected source IPv4 CIDR or destination IPv4 /32");
+        }
+        destination.resize(slash);
     }
-    in_addr dst{}, hop{};
-    if (inet_pton(AF_INET, destination.c_str(), &dst) != 1 ||
-        inet_pton(AF_INET, next_hop.c_str(), &hop) != 1 || hop.s_addr == 0) {
-        throw std::runtime_error("Expected an IPv4 destination (/32) and a nonzero IPv4 redirect address");
+    in_addr dst{};
+    if (inet_pton(AF_INET, destination.c_str(), &dst) != 1) {
+        throw std::runtime_error("Expected an IPv4 match prefix and a nonzero IPv4 redirect address");
     }
 
     const auto eq = match.find('=');
@@ -64,35 +71,68 @@ Rule manual_rule(std::string destination, const std::string& match, const std::s
         throw std::runtime_error("Expected icmp, tcp=PORT, udp=PORT, tcp=any or udp=any");
     }
 
-    std::string body("\x01\x20", 2);
-    body.append(reinterpret_cast<const char*>(&dst.s_addr), 4);
+    const uint32_t mask = prefix_length == 0 ? 0 : UINT32_MAX << (32 - prefix_length);
+    if ((ntohl(dst.s_addr) & ~mask) != 0) {
+        throw std::runtime_error("IPv4 prefix must use its network address");
+    }
+    std::string body(1, source_prefix ? '\x02' : '\x01');
+    body += static_cast<char>(prefix_length);
+    body.append(reinterpret_cast<const char*>(&dst.s_addr), (prefix_length + 7) / 8);
     body.append("\x03\x81", 2);
     body += static_cast<char>(ipproto);
     if (ipproto != 1) {
         if (eq == std::string::npos) {
-            throw std::runtime_error("Specify an explicit destination port or =any");
+            throw std::runtime_error("Specify PORT, src:PORT or any");
         }
-        const auto value = match.substr(eq + 1);
+        auto value = match.substr(eq + 1);
         if (value != "any") {
+            const bool source_port = value.rfind("src:", 0) == 0;
+            if (source_port) value.erase(0, 4);
             unsigned port = 0;
             const auto end = value.data() + value.size();
             const auto parsed = std::from_chars(value.data(), end, port);
             if (parsed.ec != std::errc{} || parsed.ptr != end || port == 0 || port > 65535) {
-                throw std::runtime_error("Destination port must be 1..65535 or any");
+                throw std::runtime_error("Port must be 1..65535 or any");
             }
-            body.append("\x05\x91", 2);
+            body += source_port ? '\x06' : '\x05';
+            body += '\x91';
             body += static_cast<char>(port >> 8);
             body += static_cast<char>(port & 0xff);
         }
     }
     auto attr = redirect;
-    attr.replace(5, 4, reinterpret_cast<const char*>(&hop.s_addr), 4);
-    return {static_cast<char>(body.size()) + body, attr, destination + "/32 " + match + " -> " + next_hop};
+    if (next_hop == "discard") {
+        attr = std::string("\xc0\x10\x08\x80\x06\x00\x00\x00\x00\x00\x00", 11);
+    } else if (next_hop.rfind("rt=", 0) == 0) {
+        const auto rt = next_hop.substr(3);
+        const auto sep = rt.find(':');
+        uint32_t asn = 0, value = 0;
+        auto parse = [](const std::string& text, uint32_t& result) {
+            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), result);
+            return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
+        };
+        if (sep == std::string::npos || !parse(rt.substr(0, sep), asn) ||
+            !parse(rt.substr(sep + 1), value) || (asn > UINT16_MAX && value > UINT16_MAX))
+            throw std::runtime_error("Invalid Route Target");
+        attr = std::string("\xc0\x10\x08", 3) + (asn <= UINT16_MAX ? '\x80' : '\x82') + '\x08';
+        auto append = [&](uint32_t number, unsigned bytes) {
+            while (bytes) attr += static_cast<char>(number >> (8 * --bytes));
+        };
+        append(asn, asn <= UINT16_MAX ? 2 : 4);
+        append(value, asn <= UINT16_MAX ? 4 : 2);
+    } else {
+        in_addr hop{};
+        if (inet_pton(AF_INET, next_hop.c_str(), &hop) != 1 || hop.s_addr == 0)
+            throw std::runtime_error("Expected nonzero IPv4 redirect address, discard or rt=ASN:VALUE");
+        attr.replace(5, 4, reinterpret_cast<const char*>(&hop.s_addr), 4);
+    }
+    return {static_cast<char>(body.size()) + body, attr,
+            (source_prefix ? "src=" : "") + destination + "/" + std::to_string(prefix_length) + " " + match + " -> " + next_hop};
 }
 
-apipb::AddPathRequest add_request(const Rule& rule) {
-    apipb::AddPathRequest request;
-    request.set_table_type(apipb::GLOBAL);
+api::AddPathRequest add_request(const Rule& rule) {
+    api::AddPathRequest request;
+    request.set_table_type(api::TABLE_TYPE_GLOBAL);
     auto* path = request.mutable_path();
     set_family(path->mutable_family());
     path->set_nlri_binary(rule.nlri);
@@ -131,11 +171,18 @@ std::string decode_uuid(const std::string& value) {
 Rule rule_from_filename(const std::string& filename) {
     const auto separator = filename.find('-', 5);
     if (separator == std::string::npos || filename.size() != separator + 1 + 22 + 5 ||
-        (separator != 25 && separator != 33)) {
+        filename.substr(filename.size() - 5) != ".uuid" || separator < 17 || separator > 33) {
         throw std::runtime_error("Invalid rule state filename: " + filename);
     }
     const auto match = unhex(filename.substr(5, separator - 5));
     const auto attr = unhex(filename.substr(separator + 1, 22));
+    const unsigned prefix_length = static_cast<unsigned char>(match[2]);
+    const size_t prefix_bytes = (prefix_length + 7) / 8;
+    const size_t protocol_index = 5 + prefix_bytes;
+    if (prefix_length > 32 || (match[1] != 1 && match[1] != 2) ||
+        (match.size() != protocol_index + 1 && match.size() != protocol_index + 5)) {
+        throw std::runtime_error("Invalid prefix or match length in rule state filename: " + filename);
+    }
     auto ipv4 = [](const char* bytes) {
         char address[INET_ADDRSTRLEN];
         if (!inet_ntop(AF_INET, bytes, address, sizeof(address))) {
@@ -144,32 +191,52 @@ Rule rule_from_filename(const std::string& filename) {
         return std::string(address);
     };
     std::string selector;
-    switch (match[9]) {
+    switch (match[protocol_index]) {
         case 1: selector = "icmp"; break;
         case 6: selector = "tcp"; break;
         case 17: selector = "udp"; break;
         default: throw std::runtime_error("Invalid protocol in rule state filename: " + filename);
     }
-    if (match[9] != 1) {
+    if (match[protocol_index] != 1) {
         selector += "=";
-        if (match.size() == 14) {
-            const unsigned hi = static_cast<unsigned char>(match[12]);
-            const unsigned lo = static_cast<unsigned char>(match[13]);
+        if (match.size() == protocol_index + 5) {
+            if (match[protocol_index + 1] == 6) selector += "src:";
+            const unsigned hi = static_cast<unsigned char>(match[protocol_index + 3]);
+            const unsigned lo = static_cast<unsigned char>(match[protocol_index + 4]);
             selector += std::to_string((hi << 8) | lo);
         } else {
             selector += "any";
         }
     }
-    const auto rule = manual_rule(ipv4(match.data() + 3), selector, ipv4(attr.data() + 5));
+    std::array<char, 4> address{};
+    std::copy_n(match.data() + 3, prefix_bytes, address.data());
+    const auto prefix = (match[1] == 2 ? "src=" : "") + ipv4(address.data()) + "/" + std::to_string(prefix_length);
+    std::string action;
+    if (attr[3] == '\x01' && attr[4] == '\x0c') {
+        action = ipv4(attr.data() + 5);
+    } else if (static_cast<uint8_t>(attr[3]) == 0x80 && attr[4] == '\x06') {
+        action = "discard";
+    } else if ((static_cast<uint8_t>(attr[3]) == 0x80 || static_cast<uint8_t>(attr[3]) == 0x82) && attr[4] == '\x08') {
+        const unsigned as_bytes = static_cast<uint8_t>(attr[3]) == 0x80 ? 2 : 4;
+        auto read = [&](unsigned offset, unsigned count) {
+            uint32_t value = 0;
+            for (unsigned i = 0; i < count; ++i) value = (value << 8) | static_cast<uint8_t>(attr[offset + i]);
+            return value;
+        };
+        action = "rt=" + std::to_string(read(5, as_bytes)) + ":" + std::to_string(read(5 + as_bytes, 6 - as_bytes));
+    } else {
+        throw std::runtime_error("Unsupported action in rule state filename");
+    }
+    const auto rule = manual_rule(prefix, selector, action);
     if (rule.nlri != match || rule.redirect != attr) {
         throw std::runtime_error("Invalid wire data in rule state filename: " + filename);
     }
     return rule;
 }
 
-apipb::DeletePathRequest delete_request(const std::string& value) {
-    apipb::DeletePathRequest request;
-    request.set_table_type(apipb::GLOBAL);
+api::DeletePathRequest delete_request(const std::string& value) {
+    api::DeletePathRequest request;
+    request.set_table_type(api::TABLE_TYPE_GLOBAL);
     request.set_uuid(decode_uuid(value));
     return request;
 }
@@ -220,14 +287,20 @@ struct Presence {
     bool same_action = false;
 };
 
-// Normalize single-byte destination-port equality to the project encoder's two-byte form.
+// Normalize a trailing single-byte port equality to the project encoder's two-byte form.
 std::string normalize_nlri(const std::string& nlri_bytes) {
-    if (nlri_bytes.size() == 13 && nlri_bytes[0] == '\x0c' &&
-        nlri_bytes[10] == '\x05' && nlri_bytes[11] == '\x81') {
+    if (nlri_bytes.size() >= 9 && nlri_bytes.size() <= 13 &&
+        static_cast<unsigned char>(nlri_bytes[0]) == nlri_bytes.size() - 1 &&
+        (nlri_bytes[1] == 1 || nlri_bytes[1] == 2) &&
+        static_cast<unsigned char>(nlri_bytes[2]) <= 32 &&
+        nlri_bytes.size() == 9 + (static_cast<unsigned char>(nlri_bytes[2]) + 7U) / 8U &&
+        nlri_bytes[nlri_bytes.size() - 6] == '\x03' && nlri_bytes[nlri_bytes.size() - 5] == '\x81' &&
+        (nlri_bytes[nlri_bytes.size() - 3] == '\x05' || nlri_bytes[nlri_bytes.size() - 3] == '\x06') &&
+        nlri_bytes[nlri_bytes.size() - 2] == '\x81') {
         auto normalized = nlri_bytes;
-        normalized[0] = '\x0d';
-        normalized[11] = '\x91';
-        normalized.insert(12, 1, '\x00');
+        ++normalized[0];
+        normalized[normalized.size() - 2] = '\x91';
+        normalized.insert(normalized.size() - 1, 1, '\x00');
         return normalized;
     }
     return nlri_bytes;
@@ -268,82 +341,42 @@ grpc::Status list_paths(Stub& stub, Request& request, const std::vector<Rule>& r
 
 class Client {
 public:
-    Client() {
-        auto channel = grpc::CreateChannel(endpoint, grpc::InsecureChannelCredentials());
-        v4 = api::GoBgpService::NewStub(channel);
-        v3 = apipb::GobgpApi::NewStub(channel);
-    }
+    Client() : stub(api::GoBgpService::NewStub(grpc::CreateChannel(endpoint, grpc::InsecureChannelCredentials()))) {}
 
     std::vector<Presence> list(const std::vector<Rule>& rules) {
         std::vector<Presence> found(rules.size());
-        const auto deadline = rpc_deadline();
         api::ListPathRequest request;
         request.set_table_type(api::TABLE_TYPE_GLOBAL);
-        auto status = list_paths<api::ListPathResponse>(*v4, request, rules, found, deadline);
-        if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
-            found.assign(rules.size(), {});
-            apipb::ListPathRequest legacy;
-            legacy.set_table_type(apipb::GLOBAL);
-            status = list_paths<apipb::ListPathResponse>(*v3, legacy, rules, found, deadline);
-        }
-        if (!status.ok()) {
-            throw std::runtime_error("ListPath: " + rpc_error(status));
-        }
+        auto status = list_paths<api::ListPathResponse>(*stub, request, rules, found, rpc_deadline());
+        if (!status.ok()) throw std::runtime_error("ListPath: " + rpc_error(status));
         return found;
     }
 
     grpc::Status add(const Rule& rule, std::string& uuid) {
-        const auto deadline = rpc_deadline();
-        const auto legacy = add_request(rule);
-        api::AddPathRequest request;
-        request.set_table_type(api::TABLE_TYPE_GLOBAL);
-        auto* path = request.mutable_path();
-        set_family(path->mutable_family());
-        path->set_nlri_binary(legacy.path().nlri_binary());
-        *path->mutable_pattrs_binary() = legacy.path().pattrs_binary();
-        grpc::ClientContext context_v4;
-        context_v4.set_deadline(deadline);
+        grpc::ClientContext context;
+        context.set_deadline(rpc_deadline());
         api::AddPathResponse response;
-        auto status = v4->AddPath(&context_v4, request, &response);
-        if (status.error_code() != grpc::StatusCode::UNIMPLEMENTED) {
-            if (status.ok()) uuid = response.uuid();
-            return status;
-        }
-        grpc::ClientContext context_v3;
-        context_v3.set_deadline(deadline);
-        apipb::AddPathResponse response_v3;
-        status = v3->AddPath(&context_v3, legacy, &response_v3);
-        if (status.ok()) uuid = response_v3.uuid();
+        const auto status = stub->AddPath(&context, add_request(rule), &response);
+        if (status.ok()) uuid = response.uuid();
         return status;
     }
 
     grpc::Status withdraw(const std::string& uuid) {
-        const auto deadline = rpc_deadline();
-        const auto legacy = delete_request(uuid);
-        api::DeletePathRequest request;
-        request.set_table_type(api::TABLE_TYPE_GLOBAL);
-        request.set_uuid(legacy.uuid());
-        grpc::ClientContext context_v4;
-        context_v4.set_deadline(deadline);
+        grpc::ClientContext context;
+        context.set_deadline(rpc_deadline());
         api::DeletePathResponse response;
-        const auto status = v4->DeletePath(&context_v4, request, &response);
-        if (status.error_code() != grpc::StatusCode::UNIMPLEMENTED) return status;
-        grpc::ClientContext context_v3;
-        context_v3.set_deadline(deadline);
-        google::protobuf::Empty response_v3;
-        return v3->DeletePath(&context_v3, legacy, &response_v3);
+        return stub->DeletePath(&context, delete_request(uuid), &response);
     }
 
 private:
-    std::unique_ptr<api::GoBgpService::Stub> v4;
-    std::unique_ptr<apipb::GobgpApi::Stub> v3;
+    std::unique_ptr<api::GoBgpService::Stub> stub;
 };
 
 void show_status(const std::vector<Rule>& rules, const std::vector<std::string>& uuids,
                  const std::vector<Presence>& found) {
     for (size_t i = 0; i < rules.size(); ++i) {
         std::cout << rules[i].name << " LOCAL_UUID=" << uuids[i] << " RIB="
-                  << (found[i].same_action ? "matching redirect" :
+                  << (found[i].same_action ? "matching action" :
                       found[i].same_nlri ? "same NLRI, different attributes" : "absent") << '\n';
     }
 }
@@ -449,7 +482,7 @@ void self_test() {
     for (size_t i = 0; i < names.size(); ++i) {
         const auto request = add_request({nlri(i), redirect, names[i]});
         const auto& path = request.path();
-        if (request.table_type() != apipb::GLOBAL || !request.vrf_id().empty() ||
+        if (request.table_type() != api::TABLE_TYPE_GLOBAL || !request.vrf_id().empty() ||
             path.family().afi() != 1 || path.family().safi() != 133 ||
             hex(path.nlri_binary()) != (i == 0 ? "090120c38a43e7038106" : "090120c38a43e7038111") ||
             path.pattrs_binary_size() != 3 || hex(path.pattrs_binary(0)) != "40010102" ||
@@ -472,9 +505,31 @@ void self_test() {
         }
     }
     const std::string uuid = "000102030405060708090a0b0c0d0e0f";
+    for (const auto& vector : {std::array{"src=195.138.67.231/32", "tcp=src:80", "0d0220c38a43e703810606910050"},
+                              std::array{"src=192.0.2.128/25", "tcp=any", "090219c0000280038106"},
+                              std::array{"192.0.2.1/32", "udp=src:80", "0d0120c000020103811106910050"},
+                              std::array{"src=192.0.2.0/24", "tcp=80", "0c0218c0000203810605910050"}}) {
+        const auto rule = manual_rule(vector[0], vector[1], "172.20.66.5");
+        const auto restored = rule_from_filename("rule-" + hex(rule.nlri) + "-" + hex(rule.redirect) + ".uuid");
+        if (hex(rule.nlri) != vector[2] || hex(rule.redirect) != "c01008010cac1442050000" ||
+            restored.nlri != rule.nlri || restored.redirect != rule.redirect || restored.name != rule.name) {
+            throw std::runtime_error("Unexpected source match wire format or state filename");
+        }
+    }
+    if (hex(normalize_nlri(unhex("0c0220c38a43e7038106068150"))) != "0d0220c38a43e703810606910050") {
+        throw std::runtime_error("Unexpected source port normalization");
+    }
+    for (const auto& test : {std::pair{"discard", "c010088006000000000000"},
+                            std::pair{"rt=65666:666", "c01008820800010082029a"},
+                            std::pair{"rt=64512:666", "c010088008fc000000029a"}}) {
+        const auto rule = manual_rule("192.0.2.1/32", "tcp=443", test.first);
+        if (hex(rule.redirect) != test.second ||
+            rule_from_filename("rule-" + hex(rule.nlri) + "-" + hex(rule.redirect) + ".uuid").name != rule.name)
+            throw std::runtime_error("Unexpected action wire format");
+    }
     const auto request = delete_request(uuid);
-    if (hex(request.uuid()) != uuid || request.has_path() || request.has_family() ||
-        request.table_type() != apipb::GLOBAL || !request.vrf_id().empty()) {
+    if (hex(request.uuid()) != uuid ||
+        request.table_type() != api::TABLE_TYPE_GLOBAL || !request.vrf_id().empty()) {
         throw std::runtime_error("Unexpected DeletePath request");
     }
     std::cout << "Offline self-test passed\n";
@@ -489,7 +544,8 @@ int main(int argc, char** argv) {
             return 0;
         }
         if ((argc != 2 && argc != 5) || (command != "announce" && command != "status" && command != "withdraw")) {
-            std::cerr << "Usage: flowspec-test {announce|status|withdraw} [DESTINATION MATCH REDIRECT_IPV4]\n";
+            std::cerr << "Usage: flowspec-test {announce|status|withdraw} [DESTINATION|src=PREFIX MATCH REDIRECT_IPV4|discard|rt=ASN:VALUE]\n"
+                      << "MATCH: icmp, tcp=PORT, udp=PORT, tcp=src:PORT, udp=src:PORT, tcp=any, udp=any\n";
             return 2;
         }
         const auto dir = std::filesystem::canonical("/proc/self/exe").parent_path();

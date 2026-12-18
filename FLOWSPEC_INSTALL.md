@@ -1,6 +1,6 @@
 # FastNetMon CE FlowSpec: Debian 13 runbook
 
-This build was tested with GoBGP `v3.12.0` and the local GoBGP gRPC API on
+This build was tested with GoBGP `v4.12.0` and the local GoBGP gRPC API on
 `127.0.0.1:50051`.
 
 ## Build dependencies
@@ -63,6 +63,7 @@ Set these values in `/etc/fastnetmon.conf` (replace placeholders):
 ```ini
 gobgp = on
 gobgp_flowspec = on
+gobgp_flowspec_action = redirect
 gobgp_flowspec_redirect_ipv4 = <SCRUBBER_IP>
 
 gobgp_flowspec_port_detection = on
@@ -80,7 +81,7 @@ or `delete <victim-ip>` and the detailed result through stdin.
 
 `gobgpd` must run locally, expose its gRPC API to FastNetMon on
 `127.0.0.1:50051`, and establish IPv4 FlowSpec AFI/SAFI with the router.
-This implementation was tested against GoBGP `v3.12.0`.
+GoBGP `v4.12.0` or a compatible 4.x release is required. Only the v4 gRPC API is used.
 
 Minimal `/etc/gobgpd.conf` example. All addresses and ASNs below are examples;
 replace them with your deployment values.
@@ -112,7 +113,9 @@ RFC 8955 redirect-to-IPv4 extended community.
 FastNetMon stores AddPath UUID lifecycle state only in memory. After a
 FastNetMon restart it cannot withdraw paths installed before that restart.
 In this deployment model, restart `gobgpd` before starting FastNetMon so old
-dynamic FlowSpec paths are cleared from GoBGP:
+dynamic FlowSpec paths are cleared from GoBGP. A GoBGP restart also removes
+manually installed dynamic paths. Coordinate cleanup and preserve or restore
+those paths before using the following procedure:
 
 ```bash
 sudo systemctl restart gobgpd
@@ -136,5 +139,16 @@ gobgp global rib -a ipv4-flowspec
 cmake --build build-step2-gobgp --target fastnetmon_tests --parallel "$(nproc)"
 
 ./build-step2-gobgp/fastnetmon_tests \
-  --gtest_filter='flowspec.*:gobgp_flowspec_rule_builder.*:gobgp_flowspec_port_classifier.*:gobgp_flowspec_notification_formatter.*'
+  --gtest_filter='flowspec.*:gobgp_*.*'
+```
+
+
+For the opt-in integration test, build the dedicated binary and run the
+launcher with permission to create a network namespace. It starts GoBGP on
+port 55051 with no BGP neighbors, exercises the real gRPC client and checks
+that its RIB is empty before shutting it down.
+
+```bash
+cmake --build build-step2-gobgp --target gobgp_flowspec_integration
+sudo bash src/tests/run_gobgp_flowspec_integration.sh build-step2-gobgp/gobgp_flowspec_integration
 ```

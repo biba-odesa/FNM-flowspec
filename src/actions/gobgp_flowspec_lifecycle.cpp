@@ -3,35 +3,40 @@
 #include <tuple>
 
 bool gobgp_flowspec_rule_key_t::operator<(const gobgp_flowspec_rule_key_t& other) const {
-    return std::tie(destination_ipv4, protocol_present, protocol, destination_port_present, destination_port)
+    return std::tie(destination_ipv4, protocol_present, protocol, destination_port_present, destination_port, reverse)
            < std::tie(other.destination_ipv4,
                       other.protocol_present,
                       other.protocol,
                       other.destination_port_present,
-                      other.destination_port);
+                      other.destination_port, other.reverse);
 }
 
 bool build_gobgp_flowspec_rule_key(const flow_spec_rule_t& flow_spec_rule, gobgp_flowspec_rule_key_t& rule_key) {
-    if (!flow_spec_rule.destination_subnet_ipv4_used || flow_spec_rule.destination_subnet_ipv4.cidr_prefix_length != 32
-        || flow_spec_rule.protocols.size() > 1 || flow_spec_rule.destination_ports.size() > 1) {
+    const bool reverse = flow_spec_rule.source_subnet_ipv4_used;
+    const auto& prefix = reverse ? flow_spec_rule.source_subnet_ipv4 : flow_spec_rule.destination_subnet_ipv4;
+    const auto& ports = reverse ? flow_spec_rule.source_ports : flow_spec_rule.destination_ports;
+    if (reverse == flow_spec_rule.destination_subnet_ipv4_used || prefix.cidr_prefix_length != 32 ||
+        flow_spec_rule.protocols.size() > 1 || ports.size() > 1 ||
+        !(reverse ? flow_spec_rule.destination_ports : flow_spec_rule.source_ports).empty()) {
         return false;
     }
 
     rule_key = gobgp_flowspec_rule_key_t{};
-    rule_key.destination_ipv4 = flow_spec_rule.destination_subnet_ipv4.subnet_address;
+    rule_key.destination_ipv4 = prefix.subnet_address;
+    rule_key.reverse = reverse;
 
     if (!flow_spec_rule.protocols.empty()) {
         rule_key.protocol_present = true;
         rule_key.protocol = flow_spec_rule.protocols.front();
     }
 
-    if (!flow_spec_rule.destination_ports.empty()) {
+    if (!ports.empty()) {
         if (!rule_key.protocol_present) {
             return false;
         }
 
         rule_key.destination_port_present = true;
-        rule_key.destination_port = flow_spec_rule.destination_ports.front();
+        rule_key.destination_port = ports.front();
     }
 
     return true;
@@ -233,7 +238,7 @@ gobgp_flowspec_refresh_protocol_plan_t gobgp_flowspec_lifecycle_t::begin_refresh
     for (const auto& [rule_key, rule_state] : rules) {
         (void)rule_state;
 
-        if (rule_key.destination_ipv4 != protocol_only_key.destination_ipv4 || !rule_key.protocol_present
+        if (rule_key.reverse || rule_key.destination_ipv4 != protocol_only_key.destination_ipv4 || !rule_key.protocol_present
             || rule_key.protocol != protocol_only_key.protocol) {
             continue;
         }
